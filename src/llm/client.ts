@@ -1,0 +1,474 @@
+import OpenAI from "openai";
+import { config } from "../config.js";
+import type { CustomerEvaluation, EffectiveTier } from "../types.js";
+
+export interface GeneratedReports {
+  llmMode: "live" | "mock";
+  model: string;
+  healthReportMarkdown: string;
+  bdScriptsMarkdown: string;
+}
+
+export interface ExtractedMemoryIntent {
+  intent:
+    | "add_memory"
+    | "list_memory"
+    | "delete_memory"
+    | "purge_expired_memory"
+    | "trigger_inspection"
+    | "query_analytics"
+    | "unknown";
+  ak_id?: string;
+  customer_name?: string;
+  reason?: string;
+  grace_weeks?: number;
+  valid_until?: string;
+  delete_id?: number;
+}
+
+export function hasValidApiKey(): boolean {
+  const key = config.apiKey.trim();
+  return key.length > 0 && key !== "your_api_key_here";
+}
+
+/**
+ * 使用大模型进行自然语言意图与实体提取（Router 对话理解层）
+ * 若未配置 API_KEY 则返回 null，由 Router 降级至本地中文规则解析器。
+ */
+export async function extractRouterIntentWithLlm(
+  userMessage: string,
+  knownCustomers: Array<{ ak_id: string; customer_name: string; bd_name: string }>,
+  currentWeek: string
+): Promise<ExtractedMemoryIntent | null> {
+  if (!hasValidApiKey()) {
+    return null;
+  }
+
+  const client = new OpenAI({
+    baseURL: config.apiBase,
+    apiKey: config.apiKey,
+  });
+
+  const resp = await client.chat.completions.create({
+    model: config.model,
+    temperature: 0,
+    response_format: { type: "json_object" },
+    messages: [
+      {
+        role: "system",
+        content: `你是 TTS API 运营助手的 Router 意图理解模块。请从用户输入中识别意图，并严格返回 JSON 对象，不要输出任何额外说明。
+当前最新业务周次为：${currentWeek}。
+已知客户目录如下：
+${JSON.stringify(knownCustomers)}
+
+可选 intent：
+- "add_memory": 用户想给某个客户添加宽限期/豁免/暂缓关停规则。必须提取 ak_id（从客户目录匹配）、customer_name、reason（简洁准确的 BD 反馈或豁免原因）、grace_weeks（整数周数，默认 2）或 valid_until（形如 YYYY-Www 或 YYYY-MM-DD）。
+- "list_memory": 用户想查看当前生效的记忆/宽限规则（如 memory list、查看记忆）。
+- "delete_memory": 用户想删除某条记忆规则，需提取 delete_id（数字）。
+- "purge_expired_memory": 用户想清理过期记忆规则。
+- "trigger_inspection": 用户想立即触发一次周度巡检。
+- "query_analytics": 用户在询问业务数据或客户/BD 现状（如“本周哪个BD名下空耗最严重？”、“哪些客户建议关停？”、“查一下某客户的数据”）。
+- "unknown": 无法归类。`,
+      },
+      {
+        role: "user",
+        content: userMessage,
+      },
+    ],
+  });
+
+  const content = resp.choices[0]?.message?.content?.trim();
+  if (!content) return null;
+  try {
+    return JSON.parse(content) as ExtractedMemoryIntent;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 基于当前巡检数据，调用大模型回答运营人员的数据问答；
+ * 未配置 API_KEY 时返回 null，由 Router 本地统计引擎回答。
+ */
+export async function answerOpsQuestionWithLlm(
+  question: string,
+  weekLabel: string,
+  evaluations: CustomerEvaluation[]
+): Promise<string | null> {
+  if (!hasValidApiKey()) {
+    return null;
+  }
+
+  const client = new OpenAI({
+    baseURL: config.apiBase,
+    apiKey: config.apiKey,
+  });
+
+  const resp = await client.chat.completions.create({
+    model: config.model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: "system",
+        content:
+          "你是 TTS API 客户健康度监控与算力成本治理助手。请严格根据提供的 JSON 业务数据，简洁、专业、数据准确地回答运营人员的问题，不编造任何不存在的数据。",
+      },
+      {
+        role: "user",
+        content: `当前周次：${weekLabel}\n业务数据：\n${JSON.stringify(
+          evaluations.map((e) => ({
+            ak_id: e.ak_id,
+            customer_name: e.customer_name,
+            bd_name: e.bd_name,
+            chars_used: e.latest_chars_used,
+            video_views: e.latest_video_views,
+            consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
+            raw_tier: e.raw_tier,
+            effective_tier: e.effective_tier,
+            memory_rule: e.active_memory_rule?.reason || null,
+          }))
+        )}\n\n运营提问：${question}`,
+      },
+    ],
+  });
+
+  return resp.choices[0]?.message?.content?.trim() || null;
+}
+
+function fmtNum(n: number): string {
+  return n.toLocaleString("zh-CN");
+}
+
+function fmtWan(n: number): string {
+  if (n >= 10_000) {
+    return `${(n / 10_000).toFixed(1)} 万`;
+  }
+  return fmtNum(n);
+}
+
+/**
+ * 调用 OpenAI 兼容格式大模型生成周报与 BD 沟通话术；
+ * 若本地未配置有效 API_KEY，则自动降级为离线高保真模板合成引擎以便演示。
+ */
+export async function generateInspectionReports(
+  weekLabel: string,
+  evaluations: CustomerEvaluation[]
+): Promise<GeneratedReports> {
+  if (!hasValidApiKey()) {
+    console.log(
+      "ℹ️  [LLM] 未在 .env 中检测到有效 API_KEY，已自动使用本地离线引擎生成演示报告（配置 .env 后将自动调用真实大模型）。"
+    );
+    return {
+      llmMode: "mock",
+      model: `${config.model} (offline-demo)`,
+      healthReportMarkdown: buildOfflineHealthReport(weekLabel, evaluations),
+      bdScriptsMarkdown: buildOfflineBdScripts(weekLabel, evaluations),
+    };
+  }
+
+  const client = new OpenAI({
+    baseURL: config.apiBase,
+    apiKey: config.apiKey,
+  });
+
+  const payloadForLlm = {
+    weekLabel,
+    totalCustomers: evaluations.length,
+    customers: evaluations.map((e) => ({
+      ak_id: e.ak_id,
+      customer_name: e.customer_name,
+      bd_name: e.bd_name,
+      latest_chars_used: e.latest_chars_used,
+      latest_video_views: e.latest_video_views,
+      consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
+      raw_tier: e.raw_tier,
+      effective_tier: e.effective_tier,
+      memory_rule: e.active_memory_rule
+        ? {
+            rule_type: e.active_memory_rule.rule_type,
+            reason: e.active_memory_rule.reason,
+            valid_until: e.active_memory_rule.valid_until,
+          }
+        : null,
+      recommended_action: e.recommended_action,
+    })),
+  };
+
+  console.log(`🤖 [LLM] 正在调用大模型 (${config.model}) 生成周度报告与 BD 沟通话术...`);
+
+  const [reportResp, bdResp] = await Promise.all([
+    client.chat.completions.create({
+      model: config.model,
+      temperature: 0.3,
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是一名资深的 AI 产品运营与算力成本治理专家。请严格基于提供的 JSON 巡检数据，用清晰的中文 Markdown 撰写一份《TTS API 周度算力健康报告》，包含：1) 核心总览指标与算力浪费估算；2) 分级明细清单（必须将命中宽限规则的客户移出「建议关停」，单独归类到「宽限期观察」板块，并注明 BD 的备注原因与截止周次；其余按建议关停、空耗预警、潜力观察、健康高产列示）；3) 本周重点治理动作建议。不得编造未出现在数据中的客户或数字。",
+        },
+        {
+          role: "user",
+          content: `以下是 ${weekLabel} 周的完整巡检统计数据，请生成《TTS API 周度算力健康报告》：\n\`\`\`json\n${JSON.stringify(
+            payloadForLlm,
+            null,
+            2
+          )}\n\`\`\``,
+        },
+      ],
+    }),
+    client.chat.completions.create({
+      model: config.model,
+      temperature: 0.4,
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是一名 AI 产品运营负责人。请仅针对数据中的异常客户（raw_tier 为「建议关停」或「空耗预警」的客户，包括处于宽限观察/记忆豁免中的客户），按 `bd_name` 分组生成《BD 异常客户确认与关停沟通话术》。每位 BD 下方必须先用表格明确列出：客户名、AK、本周消耗、分发量、历史异常周数、建议动作（若命中 memory_rule 豁免必须注明宽限期与原因），再给出一段可直接复制发给该 BD 的专业、委婉且高效的飞书/微信沟通话术。",
+        },
+        {
+          role: "user",
+          content: `以下是 ${weekLabel} 周的巡检数据，请按 bd_name 分组生成《BD 异常客户确认与关停沟通话术》：\n\`\`\`json\n${JSON.stringify(
+            payloadForLlm,
+            null,
+            2
+          )}\n\`\`\``,
+        },
+      ],
+    }),
+  ]);
+
+  const healthReportMarkdown =
+    reportResp.choices[0]?.message?.content?.trim() ||
+    buildOfflineHealthReport(weekLabel, evaluations);
+  const bdScriptsMarkdown =
+    bdResp.choices[0]?.message?.content?.trim() ||
+    buildOfflineBdScripts(weekLabel, evaluations);
+
+  return {
+    llmMode: "live",
+    model: config.model,
+    healthReportMarkdown,
+    bdScriptsMarkdown,
+  };
+}
+
+/**
+ * 离线模板引擎 A：《TTS API 周度算力健康报告》
+ */
+function buildOfflineHealthReport(
+  weekLabel: string,
+  evaluations: CustomerEvaluation[]
+): string {
+  const byTier = (tier: EffectiveTier) =>
+    evaluations.filter((e) => e.effective_tier === tier);
+
+  const shutdownList = byTier("建议关停");
+  const warningList = byTier("空耗预警");
+  const graceList = byTier("宽限期观察");
+  const potentialList = byTier("潜力观察");
+  const healthyList = byTier("健康高产");
+  const normalList = byTier("常规平稳");
+
+  const totalChars = evaluations.reduce((sum, e) => sum + e.latest_chars_used, 0);
+  const totalViews = evaluations.reduce((sum, e) => sum + e.latest_video_views, 0);
+  const wastedChars = [...shutdownList, ...warningList].reduce(
+    (sum, e) => sum + e.latest_chars_used,
+    0
+  );
+  const wasteRatio = totalChars > 0 ? ((wastedChars / totalChars) * 100).toFixed(1) : "0.0";
+
+  const lines: string[] = [
+    `# 📊 TTS API 周度算力健康报告（${weekLabel}）`,
+    "",
+    "## 1. 本周核心大盘总览",
+    `- **巡检客户总数**：${evaluations.length} 家`,
+    `- **本周总字符消耗**：${fmtNum(totalChars)} 字符（约 ${fmtWan(totalChars)}）`,
+    `- **本周视频总分发量**：${fmtNum(totalViews)} 次（约 ${fmtWan(totalViews)}）`,
+    `- **高风险空耗算力（建议关停 + 空耗预警）**：${fmtNum(wastedChars)} 字符，占总算力消耗的 **${wasteRatio}%**`,
+    "",
+    "| 健康度分级 | 客户数 | 本周字符消耗 | 治理优先级 |",
+    "| :--- | :---: | :---: | :--- |",
+    `| 🔴 建议关停 | ${shutdownList.length} | ${fmtWan(shutdownList.reduce((s, e) => s + e.latest_chars_used, 0))} | P0 - 立即限流/关停 |`,
+    `| 🟠 空耗预警 | ${warningList.length} | ${fmtWan(warningList.reduce((s, e) => s + e.latest_chars_used, 0))} | P1 - 48h 内排查确认 |`,
+    `| 🟣 宽限期观察 | ${graceList.length} | ${fmtWan(graceList.reduce((s, e) => s + e.latest_chars_used, 0))} | P2 - 跨周记忆豁免，跟进上线 |`,
+    `| 🌟 潜力观察 | ${potentialList.length} | ${fmtWan(potentialList.reduce((s, e) => s + e.latest_chars_used, 0))} | 增长机会 - 主动运营孵化 |`,
+    `| 🟢 健康高产 | ${healthyList.length} | ${fmtWan(healthyList.reduce((s, e) => s + e.latest_chars_used, 0))} | 核心资产 - 稳定保供 |`,
+    `| ⚪ 常规平稳 | ${normalList.length} | ${fmtWan(normalList.reduce((s, e) => s + e.latest_chars_used, 0))} | 常规监控 |`,
+    "",
+    "## 2. 重点治理客户明细",
+    "",
+    "### 🔴 建议关停（连续 ≥2 周高耗低播，且无有效豁免）",
+  ];
+
+  if (shutdownList.length === 0) {
+    lines.push("- 本周无需要立即关停的客户。");
+  } else {
+    lines.push("| 客户名 | AK | 对接 BD | 本周消耗 | 本周分发 | 连续异常周数 | 建议动作 |");
+    lines.push("| :--- | :--- | :--- | --: | --: | :-: | :--- |");
+    for (const c of shutdownList) {
+      lines.push(
+        `| ${c.customer_name} | \`${c.ak_id}\` | ${c.bd_name} | ${fmtNum(c.latest_chars_used)} | ${fmtNum(c.latest_video_views)} | ${c.consecutive_anomaly_weeks} 周 | ${c.recommended_action} |`
+      );
+    }
+  }
+
+  lines.push("", "### 🟠 空耗预警（本周首次触发高耗低播）");
+  if (warningList.length === 0) {
+    lines.push("- 本周无新增空耗预警客户。");
+  } else {
+    lines.push("| 客户名 | AK | 对接 BD | 本周消耗 | 本周分发 | 连续异常周数 | 建议动作 |");
+    lines.push("| :--- | :--- | :--- | --: | --: | :-: | :--- |");
+    for (const c of warningList) {
+      lines.push(
+        `| ${c.customer_name} | \`${c.ak_id}\` | ${c.bd_name} | ${fmtNum(c.latest_chars_used)} | ${fmtNum(c.latest_video_views)} | ${c.consecutive_anomaly_weeks} 周 | ${c.recommended_action} |`
+      );
+    }
+  }
+
+  lines.push("", "### 🟣 宽限期观察（命中跨周业务记忆，自动移出建议关停）");
+  if (graceList.length === 0) {
+    lines.push("- 本周无处于宽限期观察的异常客户。");
+  } else {
+    lines.push("| 客户名 | AK | 对接 BD | 本周消耗 | 本周分发 | 连续异常周数 | 宽限截止 | BD 备注原因 |");
+    lines.push("| :--- | :--- | :--- | --: | --: | :-: | :-: | :--- |");
+    for (const c of graceList) {
+      const rule = c.active_memory_rule!;
+      lines.push(
+        `| ${c.customer_name} | \`${c.ak_id}\` | ${c.bd_name} | ${fmtNum(
+          c.latest_chars_used
+        )} | ${fmtNum(c.latest_video_views)} | ${c.consecutive_anomaly_weeks} 周 | ${
+          rule.valid_until
+        } | ${rule.reason} |`
+      );
+    }
+  }
+
+  lines.push("", "### 🌟 潜力观察（低消耗高分发，高 ROI 标杆）");
+  for (const c of potentialList) {
+    lines.push(
+      `- **${c.customer_name}**（\`${c.ak_id}\`，BD：${c.bd_name}）：仅消耗 **${fmtNum(
+        c.latest_chars_used
+      )}** 字符，撬动 **${fmtNum(c.latest_video_views)}** 播放量，建议重点跟进扩量。`
+    );
+  }
+
+  lines.push("", "### 🟢 健康高产客户汇总");
+  lines.push(
+    `- 共 **${healthyList.length}** 家（${healthyList
+      .map((c) => `${c.customer_name}[${c.ak_id}]`)
+      .join("、")}），合计消耗 ${fmtWan(
+      healthyList.reduce((s, e) => s + e.latest_chars_used, 0)
+    )} 字符，贡献 ${fmtWan(
+      healthyList.reduce((s, e) => s + e.latest_video_views, 0)
+    )} 次分发，整体算力产出健康。`
+  );
+
+  lines.push(
+    "",
+    "## 3. 本周运营治理行动建议",
+    `1. **立刻止血**：针对「建议关停」的 ${shutdownList.length} 家账号，同步对应 BD 下发关停/限流通知，预计每周可释放 **${fmtWan(
+      shutdownList.reduce((s, e) => s + e.latest_chars_used, 0)
+    )}** 字符算力成本。`,
+    `2. **及时排查**：针对「空耗预警」的 ${warningList.length} 家账号，核实是否为脚本异常重试、测试未上线或渠道封禁，避免下周演变为长期空耗。`,
+    `3. **记忆履约**：对命中宽限期的 ${graceList.length} 家账号暂不执行关停，提醒 BD 在宽限期截止前同步正式上线情况。`,
+    `4. **增长挖掘**：对「潜力观察」的 ${potentialList.length} 家高杠杆客户，联合 BD 推进付费扩容或专属音色合作。`
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * 离线模板引擎 B：按 bd_name 分组的《BD 异常客户确认与关停沟通话术》
+ */
+function buildOfflineBdScripts(
+  weekLabel: string,
+  evaluations: CustomerEvaluation[]
+): string {
+  // 筛选所有原始分级为“建议关停”或“空耗预警”的客户（包含命中宽限记忆的客户，便于 BD 同步复核）
+  const abnormal = evaluations.filter(
+    (e) => e.raw_tier === "建议关停" || e.raw_tier === "空耗预警"
+  );
+
+  const lines: string[] = [
+    `# 💬 BD 异常客户确认与关停沟通话术（${weekLabel}）`,
+    "",
+    `> 共涉及 **${abnormal.length}** 家异常消耗客户，已按对接 BD 自动分组整理，可直接复制发送。`,
+  ];
+
+  if (abnormal.length === 0) {
+    lines.push("", "本周无异常消耗客户，无需 BD 介入。");
+    return lines.join("\n");
+  }
+
+  // 按 bd_name 分组
+  const byBd = new Map<string, CustomerEvaluation[]>();
+  for (const item of abnormal) {
+    const list = byBd.get(item.bd_name) || [];
+    list.push(item);
+    byBd.set(item.bd_name, list);
+  }
+
+  for (const [bdName, items] of byBd.entries()) {
+    lines.push("", `---`, "", `## 👤 对接 BD：${bdName}（共 ${items.length} 家需关注）`, "");
+    lines.push("| 客户名 | AK | 本周消耗 | 本周分发 | 历史异常周数 | 当前状态 | 建议动作 |");
+    lines.push("| :--- | :--- | --: | --: | :-: | :--- | :--- |");
+
+    for (const c of items) {
+      lines.push(
+        `| ${c.customer_name} | \`${c.ak_id}\` | ${fmtNum(c.latest_chars_used)} | ${fmtNum(c.latest_video_views)} | ${c.consecutive_anomaly_weeks} 周 | ${c.effective_tier} | ${c.recommended_action} |`
+      );
+    }
+
+    const shutdownItems = items.filter((i) => i.effective_tier === "建议关停");
+    const warningItems = items.filter((i) => i.effective_tier === "空耗预警");
+    const graceItems = items.filter((i) => i.effective_tier === "宽限期观察");
+
+    lines.push("", "**📋 可直接复制的沟通话术：**", "");
+    lines.push("```text");
+    lines.push(`@${bdName} 辛苦同步一下 ${weekLabel} 周 TTS API 算力巡检情况，您名下有 ${items.length} 家客户触发了高耗低播规则，麻烦帮忙核实：`);
+    lines.push("");
+
+    let idx = 1;
+    for (const c of shutdownItems) {
+      lines.push(
+        `${idx}. 【建议关停】${c.customer_name}（AK: ${c.ak_id}）：本周消耗 ${fmtNum(
+          c.latest_chars_used
+        )} 字符，视频分发仅 ${fmtNum(c.latest_video_views)}，已连续 ${
+          c.consecutive_anomaly_weeks
+        } 周出现大额空耗。按算力治理规范，若无特殊业务上线计划，我们计划在 24 小时后执行限流/关停；如客户确有在研项目需申请宽限，请回复原因及预计上线周次，我这边为您录入豁免记录。`
+      );
+      idx++;
+    }
+
+    for (const c of warningItems) {
+      lines.push(
+        `${idx}. 【空耗预警】${c.customer_name}（AK: ${c.ak_id}）：本周首次出现异常，消耗高达 ${fmtNum(
+          c.latest_chars_used
+        )} 字符但分发量为 ${fmtNum(
+          c.latest_video_views
+        )}（已连续异常 ${c.consecutive_anomaly_weeks} 周）。麻烦 48 小时内联系客户确认是否为脚本异常重试或内容尚未发布，避免下周触发关停阈值。`
+      );
+      idx++;
+    }
+
+    for (const c of graceItems) {
+      const rule = c.active_memory_rule!;
+      lines.push(
+        `${idx}. 【宽限期跟进】${c.customer_name}（AK: ${c.ak_id}）：本周消耗 ${fmtNum(
+          c.latest_chars_used
+        )} 字符、分发 ${fmtNum(c.latest_video_views)}（已连续异常 ${
+          c.consecutive_anomaly_weeks
+        } 周）。系统已识别您此前报备的宽限规则（${rule.reason}，有效期至 ${
+          rule.valid_until
+        }），本周已自动豁免暂缓关停，烦请同步下项目上线进度~`
+      );
+      idx++;
+    }
+
+    lines.push("");
+    lines.push("感谢配合，有任何客户特殊背景随时告诉我，我会同步写入巡检记忆库！");
+    lines.push("```");
+  }
+
+  return lines.join("\n");
+}

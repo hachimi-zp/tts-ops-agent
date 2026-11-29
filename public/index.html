@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TTS API 客户健康度监控与算力成本治理助手</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="brand-group">
+        <div class="brand-logo">⚡</div>
+        <div>
+          <h1>TTS API 算力成本治理控制台</h1>
+          <p class="brand-subtitle">Router / Worker 解耦架构 · SQLite 本地持久化 · 跨会话记忆防误杀</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <span class="meta-pill" id="weekPill">周次：加载中...</span>
+        <span class="meta-pill meta-pill-subtle" id="enginePill">引擎：--</span>
+        <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
+        <button class="btn btn-feishu" id="feishuPushBtn" type="button">📨 推送到飞书</button>
+      </div>
+    </header>
+
+    <!-- Area 1: Top KPI Overview Cards -->
+    <section class="kpi-grid" aria-label="核心数据概览">
+      <article class="kpi-card">
+        <div class="kpi-label">本周总消耗字符数</div>
+        <div class="kpi-value" id="kpiTotalChars">--</div>
+        <div class="kpi-sub" id="kpiTotalCustomers">巡检客户：-- 家</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">本周总视频分发量</div>
+        <div class="kpi-value kpi-value-emerald" id="kpiTotalViews">--</div>
+        <div class="kpi-sub" id="kpiHealthySub">健康高产 / 潜力观察：--</div>
+      </article>
+
+      <article class="kpi-card kpi-card-warn">
+        <div class="kpi-label">异常空耗客户数</div>
+        <div class="kpi-value kpi-value-amber" id="kpiAbnormalCount">--</div>
+        <div class="kpi-sub" id="kpiWasteRatio">高风险空耗占比：--%</div>
+      </article>
+
+      <article class="kpi-card kpi-card-danger">
+        <div class="kpi-label">建议关停客户数</div>
+        <div class="kpi-value kpi-value-red" id="kpiShutdownCount">--</div>
+        <div class="kpi-sub" id="kpiGraceSub">跨周记忆豁免防误杀：-- 家</div>
+      </article>
+    </section>
+
+    <!-- Area 2 & 3: Main Split Workspace -->
+    <main class="workspace-grid">
+      <!-- Left: Router Chat Panel -->
+      <section class="panel chat-panel">
+        <div class="panel-header">
+          <div>
+            <h2>💬 运营对话窗口（Router）</h2>
+            <p class="panel-desc">支持数据问答、自然语言录入宽限记忆与秒级派发巡检</p>
+          </div>
+          <button class="btn btn-primary" id="runInspectBtn" type="button">
+            ▶ 立即执行周度巡检
+          </button>
+        </div>
+
+        <div class="chat-messages" id="chatMessages">
+          <div class="chat-bubble chat-bubble-agent">
+            <div class="bubble-author">Router Agent</div>
+            <div class="bubble-body">
+              你好！我是 <strong>TTS API 算力治理助手</strong>。<br/>
+              你可以点击上方<strong>【立即执行周度巡检】</strong>，或直接向我提问、录入 BD 宽限期规则（自动防误杀）。
+            </div>
+          </div>
+        </div>
+
+        <div class="quick-prompts">
+          <span class="quick-label">快捷演示：</span>
+          <button class="chip-btn" data-prompt="本周哪个BD名下空耗最严重？" type="button">哪个BD空耗最严重？</button>
+          <button class="chip-btn" data-prompt="客户极速脚本测试号的BD说他们下周统一发视频，先给2周宽限期，暂时别关停" type="button">给极速脚本测试号2周宽限</button>
+          <button class="chip-btn" data-prompt="有哪些潜力观察客户？" type="button">查潜力客户</button>
+          <button class="chip-btn" data-prompt="memory list" type="button">memory list</button>
+        </div>
+
+        <form class="chat-form" id="chatForm">
+          <input
+            type="text"
+            id="chatInput"
+            class="chat-input"
+            placeholder="输入问题或宽限规则，例如：本周哪个BD名下空耗最严重？"
+            autocomplete="off"
+          />
+          <button class="btn btn-primary" id="chatSendBtn" type="submit">发送</button>
+        </form>
+      </section>
+
+      <!-- Right: Health Report & BD Scripts Tabs -->
+      <section class="panel report-panel">
+        <div class="panel-header panel-header-tabs">
+          <div class="tabs" role="tablist">
+            <button class="tab-btn active" data-tab="table" role="tab" type="button">
+              📋 客户分级明细表
+            </button>
+            <button class="tab-btn" data-tab="report" role="tab" type="button">
+              📊 最新周度报告
+            </button>
+            <button class="tab-btn" data-tab="scripts" role="tab" type="button">
+              💬 一键复制 BD 话术
+            </button>
+          </div>
+          <div class="tab-extra-actions" id="tabExtraActions"></div>
+        </div>
+
+        <!-- Tab 1: Customer Classification Table -->
+        <div class="tab-pane active" id="pane-table">
+          <div class="filter-bar" id="tierFilterBar">
+            <button class="filter-pill active" data-tier="ALL" type="button">全部</button>
+            <button class="filter-pill" data-tier="建议关停" type="button">🔴 建议关停</button>
+            <button class="filter-pill" data-tier="空耗预警" type="button">🟠 空耗预警</button>
+            <button class="filter-pill" data-tier="宽限期观察" type="button">🟣 宽限期观察</button>
+            <button class="filter-pill" data-tier="潜力观察" type="button">🌟 潜力观察</button>
+            <button class="filter-pill" data-tier="健康高产" type="button">🟢 健康高产</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>客户名 / AK</th>
+                  <th>对接 BD</th>
+                  <th class="num">本周消耗</th>
+                  <th class="num">视频分发</th>
+                  <th class="center">异常周数</th>
+                  <th>健康度分级</th>
+                  <th>治理建议 / BD 备注</th>
+                </tr>
+              </thead>
+              <tbody id="customerTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: Latest Weekly Report -->
+        <div class="tab-pane" id="pane-report">
+          <div class="report-toolbar">
+            <span class="report-meta" id="reportMetaInfo">报告元数据加载中...</span>
+            <button class="btn btn-outline btn-sm" id="copyReportBtn" type="button">📋 复制周报 Markdown</button>
+          </div>
+          <article class="markdown-body" id="reportContent"></article>
+        </div>
+
+        <!-- Tab 3: BD Communication Scripts -->
+        <div class="tab-pane" id="pane-scripts">
+          <div class="bd-scripts-grid" id="bdScriptsContainer"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Area 4: Bottom Runtime Status & Active Business Memories -->
+    <section class="bottom-grid">
+      <!-- Worker Tasks & Watchdog Status -->
+      <section class="panel status-panel">
+        <div class="panel-header">
+          <div>
+            <h2>⚙️ 后台运行状态（Worker &amp; Watchdog）</h2>
+            <div class="status-badges">
+              <span class="status-dot"><i class="dot-green"></i>Worker 异步队列在线</span>
+              <span class="status-dot"><i class="dot-blue"></i>Watchdog 60s 超时熔断</span>
+              <span class="status-dot"><i class="dot-slate"></i>Cron 每周一 09:00</span>
+            </div>
+          </div>
+          <div class="panel-btn-group">
+            <button class="btn btn-outline btn-sm" id="watchdogTestBtn" type="button">🐶 测试 Watchdog 熔断</button>
+            <button class="btn btn-outline btn-sm" id="refreshBtn" type="button">🔄 刷新</button>
+          </div>
+        </div>
+        <div class="table-wrap table-wrap-compact">
+          <table class="data-table data-table-compact">
+            <thead>
+              <tr>
+                <th>任务工单 ID</th>
+                <th>触发来源</th>
+                <th>状态</th>
+                <th>更新时间</th>
+                <th>异常/备注</th>
+              </tr>
+            </thead>
+            <tbody id="tasksTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Active Business Memories -->
+      <section class="panel memory-panel">
+        <div class="panel-header">
+          <div>
+            <h2>🧠 当前生效业务记忆（memory_rules）</h2>
+            <p class="panel-desc">命中有效宽限期的客户将在巡检时自动移出「建议关停」</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="cleanMemoryBtn" type="button">🧹 清理过期规则</button>
+        </div>
+        <div class="memory-list" id="memoryListContainer"></div>
+      </section>
+    </section>
+  </div>
+
+  <!-- Feishu Webhook Config & Preview Modal -->
+  <div class="modal-backdrop hidden" id="feishuModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="feishuModalTitle">📨 飞书自定义机器人 Webhook 配置</h3>
+        <button class="modal-close" id="feishuModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="form-label" for="feishuWebhookInput">飞书群机器人 Webhook URL（可选）</label>
+        <input
+          type="url"
+          id="feishuWebhookInput"
+          class="text-input"
+          placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx"
+        />
+        <p class="form-hint">
+          仅保存在浏览器本地（不会写入代码库）。留空点击推送时，将生成标准飞书交互式卡片预览，便于本地演示。
+        </p>
+
+        <div id="feishuPreviewBox" class="feishu-preview hidden">
+          <div class="feishu-preview-header" id="feishuPreviewStatus"></div>
+          <pre class="feishu-json" id="feishuPreviewJson"></pre>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="feishuSaveBtn" type="button">保存配置</button>
+        <button class="btn btn-feishu" id="feishuConfirmPushBtn" type="button">立即推送异常摘要卡片</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
