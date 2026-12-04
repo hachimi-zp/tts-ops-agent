@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TTS API 客户健康度监控与算力成本治理助手</title>
+  <title>AI API 漏斗监测与算力成本治理控制台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,14 +13,16 @@
       <div class="brand-group">
         <div class="brand-logo">⚡</div>
         <div>
-          <h1>TTS API 算力成本治理控制台</h1>
-          <p class="brand-subtitle">Router / Worker 解耦架构 · SQLite 本地持久化 · 跨会话记忆防误杀</p>
+          <h1>AI API 漏斗监测与算力治理控制台</h1>
+          <p class="brand-subtitle">Router / Worker 解耦 · 生成失败 &amp; 未下载 Badcase 雷达 · 本地 CSV 导入 · 跨会话记忆复测</p>
         </div>
       </div>
 
       <div class="header-actions">
         <span class="meta-pill" id="weekPill">周次：加载中...</span>
         <span class="meta-pill meta-pill-subtle" id="enginePill">引擎：--</span>
+        <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
+        <button class="btn btn-outline" id="resetSeedBtn" type="button">🔄 重置演示数据</button>
         <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
         <button class="btn btn-feishu" id="feishuPushBtn" type="button">📨 推送到飞书</button>
       </div>
@@ -29,27 +31,27 @@
     <!-- Area 1: Top KPI Overview Cards -->
     <section class="kpi-grid" aria-label="核心数据概览">
       <article class="kpi-card">
-        <div class="kpi-label">本周总消耗字符数</div>
+        <div class="kpi-label">本周总算力消耗 &amp; 巡检客户</div>
         <div class="kpi-value" id="kpiTotalChars">--</div>
-        <div class="kpi-sub" id="kpiTotalCustomers">巡检客户：-- 家</div>
-      </article>
-
-      <article class="kpi-card">
-        <div class="kpi-label">本周总视频分发量</div>
-        <div class="kpi-value kpi-value-emerald" id="kpiTotalViews">--</div>
-        <div class="kpi-sub" id="kpiHealthySub">健康高产 / 潜力观察：--</div>
-      </article>
-
-      <article class="kpi-card kpi-card-warn">
-        <div class="kpi-label">异常空耗客户数</div>
-        <div class="kpi-value kpi-value-amber" id="kpiAbnormalCount">--</div>
-        <div class="kpi-sub" id="kpiWasteRatio">高风险空耗占比：--%</div>
+        <div class="kpi-sub" id="kpiTotalCustomers">覆盖 -- 家客户 · 总分发 --</div>
       </article>
 
       <article class="kpi-card kpi-card-danger">
-        <div class="kpi-label">建议关停客户数</div>
-        <div class="kpi-value kpi-value-red" id="kpiShutdownCount">--</div>
-        <div class="kpi-sub" id="kpiGraceSub">跨周记忆豁免防误杀：-- 家</div>
+        <div class="kpi-label">全局生成失败率（硬失败雷达）</div>
+        <div class="kpi-value kpi-value-red" id="kpiFailureRate">--%</div>
+        <div class="kpi-sub" id="kpiFailureSub">失败 -- / 发起 -- 次 · 高失败预警 -- 家</div>
+      </article>
+
+      <article class="kpi-card kpi-card-warn">
+        <div class="kpi-label">生成→下载转化率（Badcase 雷达）</div>
+        <div class="kpi-value kpi-value-amber" id="kpiDownloadRate">--%</div>
+        <div class="kpi-sub" id="kpiDownloadSub">下载 -- / 成功 -- 次 · 低下载预警 -- 家</div>
+      </article>
+
+      <article class="kpi-card kpi-card-purple">
+        <div class="kpi-label">建议关停 / 空耗与记忆复测</div>
+        <div class="kpi-value" id="kpiShutdownCount">--</div>
+        <div class="kpi-sub" id="kpiGraceSub">空耗预警 -- 家 · 宽限 -- 家 · 干预复测 -- 家</div>
       </article>
     </section>
 
@@ -60,7 +62,7 @@
         <div class="panel-header">
           <div>
             <h2>💬 运营对话窗口（Router）</h2>
-            <p class="panel-desc">支持数据问答、自然语言录入宽限记忆与秒级派发巡检</p>
+            <p class="panel-desc">支持漏斗/Badcase 问答、录入宽限或挽留复测记忆、秒级派发巡检</p>
           </div>
           <button class="btn btn-primary" id="runInspectBtn" type="button">
             ▶ 立即执行周度巡检
@@ -71,17 +73,18 @@
           <div class="chat-bubble chat-bubble-agent">
             <div class="bubble-author">Router Agent</div>
             <div class="bubble-body">
-              你好！我是 <strong>TTS API 算力治理助手</strong>。<br/>
-              你可以点击上方<strong>【立即执行周度巡检】</strong>，或直接向我提问、录入 BD 宽限期规则（自动防误杀）。
+              你好！我是 <strong>AI API 漏斗监测与算力治理助手</strong>。<br/>
+              你可以直接点击右上角<strong>【📥 导入 CSV 数据】</strong>挂载本地脱敏业务日志，或在下方查询<strong>高失败率 / 生成未下载（Badcase）客户</strong>、录入 <strong>BD 宽限 / 挽留复测记忆</strong>。
             </div>
           </div>
         </div>
 
         <div class="quick-prompts">
           <span class="quick-label">快捷演示：</span>
+          <button class="chip-btn" data-prompt="哪些客户生成了没下载或失败率高？" type="button">查高失败/未下载 Badcase</button>
+          <button class="chip-btn" data-prompt="已对麦田知识科普馆排查Badcase并发送新版教程，观察2周" type="button">录麦田 Badcase 复测</button>
           <button class="chip-btn" data-prompt="本周哪个BD名下空耗最严重？" type="button">哪个BD空耗最严重？</button>
-          <button class="chip-btn" data-prompt="客户极速脚本测试号的BD说他们下周统一发视频，先给2周宽限期，暂时别关停" type="button">给极速脚本测试号2周宽限</button>
-          <button class="chip-btn" data-prompt="有哪些潜力观察客户？" type="button">查潜力客户</button>
+          <button class="chip-btn" data-prompt="客户极速脚本测试号的BD说他们下周统一发视频，先给2周宽限期，暂时别关停" type="button">给极速脚本2周宽限</button>
           <button class="chip-btn" data-prompt="memory list" type="button">memory list</button>
         </div>
 
@@ -90,7 +93,7 @@
             type="text"
             id="chatInput"
             class="chat-input"
-            placeholder="输入问题或宽限规则，例如：本周哪个BD名下空耗最严重？"
+            placeholder="例如：哪些客户生成了没下载？或：已对麦田知识科普馆排查Badcase，观察2周"
             autocomplete="off"
           />
           <button class="btn btn-primary" id="chatSendBtn" type="submit">发送</button>
@@ -102,13 +105,13 @@
         <div class="panel-header panel-header-tabs">
           <div class="tabs" role="tablist">
             <button class="tab-btn active" data-tab="table" role="tab" type="button">
-              📋 客户分级明细表
+              📋 漏斗与客户分级明细
             </button>
             <button class="tab-btn" data-tab="report" role="tab" type="button">
-              📊 最新周度报告
+              📊 最新全链路周报
             </button>
             <button class="tab-btn" data-tab="scripts" role="tab" type="button">
-              💬 一键复制 BD 话术
+              💬 一键复制排查/挽留话术
             </button>
           </div>
           <div class="tab-extra-actions" id="tabExtraActions"></div>
@@ -118,8 +121,11 @@
         <div class="tab-pane active" id="pane-table">
           <div class="filter-bar" id="tierFilterBar">
             <button class="filter-pill active" data-tier="ALL" type="button">全部</button>
+            <button class="filter-pill" data-tier="高失败预警" type="button">💥 高失败预警</button>
+            <button class="filter-pill" data-tier="低下载预警" type="button">🔍 低下载预警</button>
             <button class="filter-pill" data-tier="建议关停" type="button">🔴 建议关停</button>
             <button class="filter-pill" data-tier="空耗预警" type="button">🟠 空耗预警</button>
+            <button class="filter-pill" data-tier="干预复测观察" type="button">🩺 干预复测观察</button>
             <button class="filter-pill" data-tier="宽限期观察" type="button">🟣 宽限期观察</button>
             <button class="filter-pill" data-tier="潜力观察" type="button">🌟 潜力观察</button>
             <button class="filter-pill" data-tier="健康高产" type="button">🟢 健康高产</button>
@@ -130,11 +136,12 @@
                 <tr>
                   <th>客户名 / AK</th>
                   <th>对接 BD</th>
-                  <th class="num">本周消耗</th>
-                  <th class="num">视频分发</th>
-                  <th class="center">异常周数</th>
+                  <th class="num">失败率 (失败/发起)</th>
+                  <th class="num">下载率 (下载/成功)</th>
+                  <th class="num">消耗 / 分发</th>
+                  <th class="center">空耗周</th>
                   <th>健康度分级</th>
-                  <th>治理建议 / BD 备注</th>
+                  <th>排查建议 / 干预备注</th>
                 </tr>
               </thead>
               <tbody id="customerTableBody"></tbody>
@@ -197,13 +204,69 @@
         <div class="panel-header">
           <div>
             <h2>🧠 当前生效业务记忆（memory_rules）</h2>
-            <p class="panel-desc">命中有效宽限期的客户将在巡检时自动移出「建议关停」</p>
+            <p class="panel-desc">支持「宽限防误杀」与「干预复测观察」，巡检时自动对比周环比恢复变化</p>
           </div>
           <button class="btn btn-outline btn-sm" id="cleanMemoryBtn" type="button">🧹 清理过期规则</button>
         </div>
         <div class="memory-list" id="memoryListContainer"></div>
       </section>
     </section>
+  </div>
+
+  <!-- Local CSV Import Modal -->
+  <div class="modal-backdrop hidden" id="csvImportModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>📥 本地 CSV 业务数据导入（支持中英文表头）</h3>
+        <button class="modal-close" id="csvModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="csv-top-bar">
+          <p class="form-hint" style="margin:0;">
+            数据仅写入本机 SQLite，<strong>不上传任何外部服务器</strong>。支持拖拽/选择后台导出的脱敏 CSV，自动识别 <code>ak_id/客户名/周次/发起生成数/失败数/成功数/下载数/消耗量/分发量</code>。
+          </p>
+          <a class="btn btn-outline btn-sm" href="/api/import-template" download="ai_ops_funnel_template.csv">
+            📄 下载标准模板
+          </a>
+        </div>
+
+        <div class="dropzone" id="csvDropzone">
+          <input type="file" id="csvFileInput" accept=".csv,text/csv" class="hidden-file-input" />
+          <div class="dropzone-icon">📂</div>
+          <div class="dropzone-title">将 CSV 文件拖拽到此处，或 <span class="dropzone-link">点击选择本地文件</span></div>
+          <div class="dropzone-sub" id="csvFileNameHint">未选择文件（也可以直接在下方文本框粘贴 CSV 内容）</div>
+        </div>
+
+        <label class="form-label" for="csvPasteArea" style="margin-top:12px;">CSV 内容预览 / 直接粘贴</label>
+        <textarea
+          id="csvPasteArea"
+          class="csv-textarea"
+          rows="6"
+          placeholder="ak_id,customer_name,bd_name,week_label,chars_used,video_views,tasks_submitted,tasks_failed,tasks_succeeded,tasks_downloaded&#10;ak_101,示例客户A,林晓峰,2026-W11,180000,12000,150,63,87,70"
+        ></textarea>
+
+        <div class="radio-group">
+          <label class="radio-card">
+            <input type="radio" name="csvMode" value="upsert" checked />
+            <div>
+              <strong>增量合并（推荐）</strong>
+              <span>按 AK + 周次覆盖更新，保留历史周次以便自动对比周环比变化</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="csvMode" value="replace" />
+            <div>
+              <strong>全量替换</strong>
+              <span>清空现有记录，仅使用本次导入的 CSV 数据重新巡检</span>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="csvCancelBtn" type="button">取消</button>
+        <button class="btn btn-primary" id="csvConfirmImportBtn" type="button">📥 导入并立即巡检</button>
+      </div>
+    </div>
   </div>
 
   <!-- Feishu Webhook Config & Preview Modal -->

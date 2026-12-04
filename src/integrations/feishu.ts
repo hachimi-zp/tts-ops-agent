@@ -22,7 +22,11 @@ function fmtWan(n: number): string {
 export function buildFeishuAlertCard(result: InspectionResult): Record<string, unknown> {
   const shutdownList = result.evaluations.filter((e) => e.effective_tier === "建议关停");
   const warningList = result.evaluations.filter((e) => e.effective_tier === "空耗预警");
-  const graceList = result.evaluations.filter((e) => e.effective_tier === "宽限期观察");
+  const highFailList = result.evaluations.filter((e) => e.effective_tier === "高失败预警");
+  const lowDlList = result.evaluations.filter((e) => e.effective_tier === "低下载预警");
+  const graceList = result.evaluations.filter(
+    (e) => e.effective_tier === "宽限期观察" || e.effective_tier === "干预复测观察"
+  );
   const wastedChars = [...shutdownList, ...warningList].reduce(
     (s, e) => s + e.latest_chars_used,
     0
@@ -42,6 +46,20 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
           .join("\n")
       : "本周暂无需要立即关停的客户 🎉";
 
+  const funnelRiskLines: string[] = [];
+  for (const c of highFailList) {
+    funnelRiskLines.push(
+      `• [硬失败] **${c.customer_name}** (\`${c.ak_id}\` | ${c.bd_name})：失败率 **${c.failure_rate}%**（${c.latest_tasks_failed}/${c.latest_tasks_submitted}），建议优先查超时/素材日志`
+    );
+  }
+  for (const c of lowDlList) {
+    funnelRiskLines.push(
+      `• [生成未下载/Badcase] **${c.customer_name}** (\`${c.ak_id}\` | ${c.bd_name})：成功 ${c.latest_tasks_succeeded} 次仅下载 ${c.latest_tasks_downloaded} 次（下载率 **${c.download_rate}%**），建议抽检 Badcase 并回访挽留`
+    );
+  }
+  const funnelRiskText =
+    funnelRiskLines.length > 0 ? funnelRiskLines.join("\n") : "本周无高失败或低下载流失预警";
+
   const warningText =
     warningList.length > 0
       ? warningList
@@ -59,9 +77,9 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
       ? graceList
           .map(
             (c) =>
-              `• **${c.customer_name}** (\`${c.ak_id}\` | 宽限至 ${
+              `• **${c.customer_name}** (\`${c.ak_id}\` | ${c.effective_tier} 至 ${
                 c.active_memory_rule?.valid_until || "-"
-              })：${c.active_memory_rule?.reason || "已命中豁免规则"}`
+              })：${c.active_memory_rule?.reason || "已命中业务记忆"}`
           )
           .join("\n")
       : "无";
@@ -73,9 +91,9 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
       header: {
         title: {
           tag: "plain_text",
-          content: `🚨 TTS API 算力健康度巡检摘要（${result.weekLabel}）`,
+          content: `🚨 AI API 全链路漏斗与算力健康巡检摘要（${result.weekLabel}）`,
         },
-        template: shutdownList.length > 0 ? "red" : "orange",
+        template: shutdownList.length > 0 || highFailList.length > 0 ? "red" : "orange",
       },
       elements: [
         {
@@ -85,33 +103,40 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
               is_short: true,
               text: {
                 tag: "lark_md",
-                content: `**本周总消耗**\n${fmtWan(result.totalCharsUsed)} 字符`,
+                content: `**本周总消耗 / 分发**\n${fmtWan(result.totalCharsUsed)} / ${fmtWan(result.totalVideoViews)}`,
               },
             },
             {
               is_short: true,
               text: {
                 tag: "lark_md",
-                content: `**本周总分发**\n${fmtWan(result.totalVideoViews)} 次`,
+                content: `**全局失败率 / 下载率**\n${result.overallFailureRate}% / ${result.overallDownloadRate}%`,
               },
             },
             {
               is_short: true,
               text: {
                 tag: "lark_md",
-                content: `**建议关停 / 空耗预警**\n🔴 ${shutdownList.length} 家 / 🟠 ${warningList.length} 家`,
+                content: `**高失败 / 低下载Badcase**\n💥 ${highFailList.length} 家 / 🔍 ${lowDlList.length} 家`,
               },
             },
             {
               is_short: true,
               text: {
                 tag: "lark_md",
-                content: `**高风险空耗算力**\n${fmtWan(wastedChars)} 字符`,
+                content: `**建议关停 / 高危空耗**\n🔴 ${shutdownList.length} 家 (${fmtWan(wastedChars)})`,
               },
             },
           ],
         },
         { tag: "hr" },
+        {
+          tag: "div",
+          text: {
+            tag: "lark_md",
+            content: `**💥 生成高失败 & 🔍 生成未下载（流失与 Badcase 排查）**\n${funnelRiskText}`,
+          },
+        },
         {
           tag: "div",
           text: {
@@ -130,7 +155,7 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
           tag: "div",
           text: {
             tag: "lark_md",
-            content: `**🟣 宽限期观察（跨周记忆防误杀）**\n${graceText}`,
+            content: `**🟣 宽限 / 干预复测观察（跨周记忆生效）**\n${graceText}`,
           },
         },
         {

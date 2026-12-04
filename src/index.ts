@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { getDb } from "./db/index.js";
+import { importUsageCsv } from "./db/csvImporter.js";
 import { OpsRouter } from "./agent/router.js";
 import { OpsWorker } from "./agent/worker.js";
 import { TaskWatchdog } from "./agent/watchdog.js";
@@ -10,7 +12,7 @@ import type { InspectionResult } from "./types.js";
 
 async function runManualInspection(targetWeek?: string): Promise<void> {
   console.log("============================================================");
-  console.log("🚀 TTS API 客户健康度监控与算力成本治理助手 - 手动巡检演示");
+  console.log("🚀 AI API 漏斗监测与算力成本治理助手 - 手动巡检演示");
   console.log("============================================================\n");
 
   const router = new OpsRouter();
@@ -45,12 +47,12 @@ async function runManualInspection(targetWeek?: string): Promise<void> {
   const result = JSON.parse(finishedTask.result_summary || "{}") as InspectionResult;
 
   console.log("\n============================================================");
-  console.log(`📄 产物一：《TTS API 周度算力健康报告》  [引擎: ${result.model}]`);
+  console.log(`📄 产物一：《AI API 全链路健康度与漏斗巡检周报》  [引擎: ${result.model}]`);
   console.log("============================================================\n");
   console.log(result.healthReportMarkdown);
 
   console.log("\n============================================================");
-  console.log("💬 产物二：《BD 异常客户确认与关停沟通话术》");
+  console.log("💬 产物二：《BD 异常客户确认、Badcase 排查与挽留话术》");
   console.log("============================================================\n");
   console.log(result.bdScriptsMarkdown);
   console.log("\n============================================================");
@@ -197,6 +199,26 @@ function runWatchdogSelfTest(): void {
   console.log("🧪 [Watchdog 自检] 超时捕获结果：", { flagged, updated });
 }
 
+function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
+  if (!csvFilePath) {
+    console.log("⚠️ 用法：npx tsx src/index.ts import <CSV文件路径> [upsert|replace]");
+    return;
+  }
+  const csvText = fs.readFileSync(csvFilePath, "utf8");
+  const mode = modeArg === "replace" ? "replace" : "upsert";
+  const summary = importUsageCsv(csvText, mode);
+  console.log(`📥 CSV 导入完成（模式: ${summary.mode}）：`);
+  console.log(`   导入行数 : ${summary.importedRows}`);
+  console.log(`   覆盖周次 : ${summary.weeks.join(", ") || "-"}`);
+  console.log(`   覆盖客户 : ${summary.uniqueCustomers} 家`);
+  if (summary.warnings.length > 0) {
+    console.log("⚠️ 警告：");
+    for (const w of summary.warnings) {
+      console.log(`   - ${w}`);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const cmd = process.argv[2] || "inspect";
   const arg1 = process.argv[3];
@@ -208,6 +230,9 @@ async function main(): Promise<void> {
       break;
     case "inspect":
       await runManualInspection(arg1);
+      break;
+    case "import":
+      runCsvImportCommand(arg1, arg2);
       break;
     case "memory":
       await runMemoryCommand(arg1, arg2);
@@ -223,10 +248,13 @@ async function main(): Promise<void> {
       break;
     default:
       console.log("可用命令：");
+      console.log("  npm run web                  # 启动本地 Web 交互控制台（支持 CSV 导入与漏斗看板）");
       console.log("  npm run inspect              # 手动立即触发一次周度巡检并输出报告与 BD 话术");
-      console.log("  npm run chat                 # 进入自然语言对话模式（录入宽限记忆/查记忆/触发巡检）");
+      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入脱敏 CSV 业务日志");
+      console.log("  npm run chat                 # 进入自然语言对话模式（查漏斗/录宽限或干预记忆/触发巡检）");
       console.log("  npm run memory:list          # 查看当前所有生效的跨周业务记忆");
       console.log("  npm run test:memory          # 运行跨会话记忆与防误杀闭环自动化测试");
+      console.log("  npm run test:funnel          # 运行漏斗监测(高失败/低下载Badcase)+CSV复测闭环测试");
       console.log("  npm run daemon               # 启动后台守护服务（含每周一 09:00 定时巡检 + 看门狗）");
       console.log("  npm run watchdog:test        # 验证 Watchdog 60s 超时熔断告警");
       break;

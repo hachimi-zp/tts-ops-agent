@@ -131,25 +131,32 @@ export class OpsRouter extends EventEmitter {
           parsed.valid_until ||
           addWeeksToLabel(currentWeek, parsed.grace_weeks ?? 2);
         const reason = parsed.reason?.trim() || text;
+        const ruleType = parsed.rule_type || "grace_period";
 
         const saved = this.memory.addRule({
           ak_id: matched.ak_id,
           customer_name: matched.customer_name,
-          rule_type: "grace_period",
+          rule_type: ruleType,
           reason,
           valid_until: validUntil,
           created_by: "ops_chat_router",
         });
 
+        const isIntervention = ruleType === "intervention_watch";
         return {
           intent: "add_memory",
           savedRule: saved,
           reply: [
-            `🧠 已记住该跨周业务规则（记忆 ID: #${saved.id}），后续巡检将自动生效防误杀：`,
+            isIntervention
+              ? `🩺 已记录该客户的挽留/排查干预记忆（记忆 ID: #${saved.id}），后续巡检将自动追踪恢复效果：`
+              : `🧠 已记住该跨周业务规则（记忆 ID: #${saved.id}），后续巡检将自动生效防误杀：`,
             `   • 客户信息：${saved.customer_name}（AK: ${saved.ak_id}，对接 BD: ${matched.bd_name}）`,
-            `   • 豁免原因：${saved.reason}`,
-            `   • 宽限截止：${saved.valid_until}（含该周次）`,
-            `   • 生效效果：有效期内若触发【建议关停】，将自动移入【宽限期观察】板块，暂缓关停。`,
+            `   • 规则类型：${isIntervention ? "干预复测观察 (intervention_watch)" : "宽限期防误杀 (grace_period)"}`,
+            `   • 业务备注：${saved.reason}`,
+            `   • 观察截止：${saved.valid_until}（含该周次）`,
+            isIntervention
+              ? `   • 生效效果：有效期内若仍命中高失败/低下载预警，将归入【干预复测观察】并持续对比周环比下载率/失败率变化。`
+              : `   • 生效效果：有效期内若触发【建议关停】，将自动移入【宽限期观察】板块，暂缓关停。`,
           ].join("\n"),
         };
       }
@@ -229,11 +236,12 @@ export class OpsRouter extends EventEmitter {
         return {
           intent: "unknown",
           reply: [
-            "🤖 我是 TTS API 算力治理助手，你可以这样对我说：",
-            "  1. 运营数据问答：「本周哪个BD名下空耗最严重？」/「哪些客户建议关停？」/「有哪些潜力客户？」",
-            "  2. 录入宽限记忆：「灰犀牛批量搬运社的BD说他们下周统一发视频，先给2周宽限期，暂时别关停」",
-            "  3. 查看/管理记忆：`memory list`、`memory delete <ID>`、`memory clean`",
-            "  4. 立即触发巡检：`inspect` 或「帮我跑一次本周巡检」",
+            "🤖 我是 AI API 漏斗监测与算力治理助手，你可以这样对我说：",
+            "  1. 漏斗与 Badcase 排查：「哪些客户生成了没下载或失败率高？」/「查一下麦田知识科普馆的漏斗数据」",
+            "  2. 算力与 BD 统计：「本周哪个BD名下空耗最严重？」/「哪些客户建议关停？」/「有哪些潜力客户？」",
+            "  3. 录入宽限/干预复测记忆：「灰犀牛批量搬运社给2周宽限期」或「已对麦田知识科普馆排查Badcase并发送新版教程，观察2周」",
+            "  4. 查看/管理记忆：`memory list`、`memory delete <ID>`、`memory clean`",
+            "  5. 立即触发巡检：`inspect` 或「帮我跑一次本周巡检」",
           ].join("\n"),
         };
     }
@@ -281,8 +289,16 @@ export class OpsRouter extends EventEmitter {
       return { intent: "list_memory" };
     }
 
-    // 4. 录入宽限期 / 豁免规则
-    if (/(宽限|豁免|暂缓|别关停|不要关停|先别关|放过|延后)/.test(text)) {
+    // 4. 录入宽限期 / 豁免规则 或 干预复测观察规则
+    if (
+      /(宽限|豁免|暂缓|别关停|不要关停|先别关|放过|延后|干预观察|复测观察)/.test(text) ||
+      /(已.{0,16}(?:排查|回访|补偿|发送|修复|处理|跟进)|(?:排查|回访|补偿|教程|修复).{0,16}(?:观察|复测))/.test(
+        text
+      )
+    ) {
+      const isIntervention =
+        /(排查|回访|补偿|教程|修复|干预|复测|badcase|下载率|失败率)/i.test(text) &&
+        !/(别关停|不要关停|宽限)/.test(text);
       // 匹配 AK 或客户名
       const akMatch = text.match(/\bak_\d+\b/i);
       let matchedCustomer = akMatch
@@ -290,7 +306,6 @@ export class OpsRouter extends EventEmitter {
         : undefined;
 
       if (!matchedCustomer) {
-        // 优先精确包含客户全名，其次匹配至少 3 字的前缀关键词
         matchedCustomer =
           knownCustomers.find((c) => text.includes(c.customer_name)) ||
           knownCustomers.find((c) => {
@@ -299,7 +314,6 @@ export class OpsRouter extends EventEmitter {
           });
       }
 
-      // 提取截止时间或宽限周数
       let validUntil: string | undefined;
       let graceWeeks = 2;
 
@@ -321,11 +335,11 @@ export class OpsRouter extends EventEmitter {
         validUntil = addWeeksToLabel(currentWeek, graceWeeks);
       }
 
-      // 提取清晰简洁的豁免原因
       const reason = this.extractCleanReason(text, matchedCustomer?.customer_name);
 
       return {
         intent: "add_memory",
+        rule_type: isIntervention ? "intervention_watch" : "grace_period",
         ak_id: matchedCustomer?.ak_id,
         customer_name: matchedCustomer?.customer_name,
         reason,
@@ -339,9 +353,9 @@ export class OpsRouter extends EventEmitter {
       return { intent: "trigger_inspection" };
     }
 
-    // 6. 运营数据问答（BD 空耗排行、建议关停名单、潜力客户、指定客户查询、总览）
+    // 6. 运营数据问答（BD 空耗排行、失败率、生成未下载/Badcase、流失风险、指定客户查询、总览）
     if (
-      /(哪个|哪些|谁|多少|最严重|排名|排行|汇总|总消耗|潜力|健康|关停|空耗|预警|查询|查一下|情况|数据|BD|bd)/.test(
+      /(哪个|哪些|谁|多少|最严重|排名|排行|汇总|总消耗|潜力|健康|关停|空耗|预警|失败|下载|导出|流失|badcase|case|查询|查一下|情况|数据|BD|bd)/i.test(
         text
       ) ||
       knownCustomers.some((c) => text.includes(c.customer_name) || text.toLowerCase().includes(c.ak_id))
@@ -381,18 +395,60 @@ export class OpsRouter extends EventEmitter {
     );
     if (specificCustomer) {
       const historyText = specificCustomer.history
-        .map((h) => `${h.week_label}: 消耗 ${fmt(h.chars_used)} / 分发 ${fmt(h.video_views)}`)
+        .map((h) => {
+          const fRate = h.tasks_submitted > 0 ? `${((h.tasks_failed / h.tasks_submitted) * 100).toFixed(1)}%` : "-";
+          const dRate = h.tasks_succeeded > 0 ? `${((h.tasks_downloaded / h.tasks_succeeded) * 100).toFixed(1)}%` : "-";
+          return `${h.week_label}: 消耗 ${fmt(h.chars_used)} | 失败率 ${fRate} (${h.tasks_failed}/${h.tasks_submitted}) | 下载率 ${dRate} (${h.tasks_downloaded}/${h.tasks_succeeded}) | 分发 ${fmt(h.video_views)}`;
+        })
         .join("\n   • ");
       const memNote = specificCustomer.active_memory_rule
-        ? `\n🧠 命中跨周记忆：宽限至 ${specificCustomer.active_memory_rule.valid_until}（${specificCustomer.active_memory_rule.reason}）`
+        ? `\n🧠 命中跨周记忆（${specificCustomer.active_memory_rule.rule_type}）：观察至 ${specificCustomer.active_memory_rule.valid_until}（${specificCustomer.active_memory_rule.reason}）`
         : "";
       return [
-        `🔎 客户「${specificCustomer.customer_name}」（${specificCustomer.ak_id} | BD：${specificCustomer.bd_name}）最新状态：`,
-        `• 当前有效分级：【${specificCustomer.effective_tier}】（原始判定：${specificCustomer.raw_tier}，连续异常 ${specificCustomer.consecutive_anomaly_weeks} 周）`,
-        `• 本周数据（${weekLabel}）：消耗 ${fmt(specificCustomer.latest_chars_used)} 字符，分发 ${fmt(specificCustomer.latest_video_views)} 次`,
+        `🔎 客户「${specificCustomer.customer_name}」（${specificCustomer.ak_id} | BD：${specificCustomer.bd_name}）最新诊断：`,
+        `• 当前有效分级：【${specificCustomer.effective_tier}】（流失信号：${specificCustomer.churn_risk_signal}）`,
+        `• 本周漏斗（${weekLabel}）：发起 ${specificCustomer.latest_tasks_submitted} 次 → 失败 ${specificCustomer.latest_tasks_failed} 次（**${specificCustomer.failure_rate}%**）→ 成功 ${specificCustomer.latest_tasks_succeeded} 次 → 下载 ${specificCustomer.latest_tasks_downloaded} 次（**${specificCustomer.download_rate}%**）`,
+        `• 算力与分发：消耗 ${fmt(specificCustomer.latest_chars_used)} | 分发 ${fmt(specificCustomer.latest_video_views)} 次`,
         `• 建议动作：${specificCustomer.recommended_action}${memNote}`,
-        `• 近 4 周走势：\n   • ${historyText}`,
+        `• 近 4 周漏斗走势：\n   • ${historyText}`,
       ].join("\n");
+    }
+
+    // 1.5 查询生成失败率高 / 生成未下载(Badcase) / 客户流失排查
+    if (/(失败|未下载|没下载|下载率|导出|badcase|case|流失)/i.test(question)) {
+      const highFail = evaluations.filter(
+        (e) => e.raw_tier === "高失败预警" || e.failure_rate >= 25
+      );
+      const lowDl = evaluations.filter(
+        (e) => e.raw_tier === "低下载预警" || (e.latest_tasks_succeeded >= 10 && e.download_rate < 25)
+      );
+      const lines = [`🔍 **${weekLabel} 周客户流失与 Badcase 漏斗排查**：`];
+      lines.push(`\n💥 **硬失败流失高危（失败率 ≥25%，共 ${highFail.length} 家）**：`);
+      if (highFail.length === 0) {
+        lines.push("• 暂无高失败预警客户");
+      } else {
+        for (const c of highFail) {
+          const delta = c.failure_rate_delta !== null ? `，周环比 ${c.failure_rate_delta >= 0 ? "+" : ""}${c.failure_rate_delta}%` : "";
+          lines.push(
+            `• **${c.customer_name}**（${c.ak_id} | BD: ${c.bd_name} | ${c.effective_tier}）：失败率 **${c.failure_rate}%**（${c.latest_tasks_failed}/${c.latest_tasks_submitted}${delta}）`
+          );
+        }
+      }
+      lines.push(`\n🔍 **生成未下载 / Badcase 排查池（下载率 <25%，共 ${lowDl.length} 家）**：`);
+      if (lowDl.length === 0) {
+        lines.push("• 暂无生成未下载预警客户");
+      } else {
+        for (const c of lowDl) {
+          const delta = c.download_rate_delta !== null ? `，周环比 ${c.download_rate_delta >= 0 ? "+" : ""}${c.download_rate_delta}%` : "";
+          lines.push(
+            `• **${c.customer_name}**（${c.ak_id} | BD: ${c.bd_name} | ${c.effective_tier}）：成功 ${c.latest_tasks_succeeded} 次仅下载 ${c.latest_tasks_downloaded} 次（下载率 **${c.download_rate}%**${delta}）`
+          );
+        }
+      }
+      lines.push(
+        `\n💡 运营动作建议：对高失败客户优先拉日志区分「系统超时/限流 vs 素材不合规」；对低下载客户抽检未下载成片定位 Badcase，回访后可对我说「已对麦田知识科普馆排查Badcase并发送新版教程，观察2周」自动追踪下周恢复率。`
+      );
+      return lines.join("\n");
     }
 
     // 2. 询问哪个 BD 空耗最严重
@@ -466,18 +522,35 @@ export class OpsRouter extends EventEmitter {
       ].join("\n");
     }
 
-    // 4. 询问建议关停 / 空耗预警 / 宽限期
+    // 4. 询问建议关停 / 空耗预警 / 宽限期 / 异常客户
     if (/(关停|空耗|预警|异常)/.test(question)) {
       const shutdown = evaluations.filter((e) => e.effective_tier === "建议关停");
+      const highFail = evaluations.filter((e) => e.effective_tier === "高失败预警");
+      const lowDl = evaluations.filter((e) => e.effective_tier === "低下载预警");
       const warning = evaluations.filter((e) => e.effective_tier === "空耗预警");
       const grace = evaluations.filter((e) => e.effective_tier === "宽限期观察");
+      const intervention = evaluations.filter((e) => e.effective_tier === "干预复测观察");
       return [
         `🚨 ${weekLabel} 周异常客户治理概览：`,
+        `• 💥 高失败预警（${highFail.length} 家）：${
+          highFail.map((c) => `${c.customer_name}(${c.ak_id}, ${c.failure_rate}%)`).join("、") || "无"
+        }`,
+        `• 🔍 低下载/Badcase预警（${lowDl.length} 家）：${
+          lowDl.map((c) => `${c.customer_name}(${c.ak_id}, 下载率${c.download_rate}%)`).join("、") || "无"
+        }`,
         `• 🔴 建议关停（${shutdown.length} 家）：${
           shutdown.map((c) => `${c.customer_name}(${c.ak_id})`).join("、") || "无"
         }`,
         `• 🟠 空耗预警（${warning.length} 家）：${
           warning.map((c) => `${c.customer_name}(${c.ak_id})`).join("、") || "无"
+        }`,
+        `• 🩺 干预复测观察（${intervention.length} 家）：${
+          intervention
+            .map(
+              (c) =>
+                `${c.customer_name}(${c.ak_id}，观察至 ${c.active_memory_rule?.valid_until})`
+            )
+            .join("、") || "无"
         }`,
         `• 🟣 宽限期观察（${grace.length} 家，已自动防误杀）：${
           grace

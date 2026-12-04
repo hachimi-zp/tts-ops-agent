@@ -1,7 +1,7 @@
 {
   "name": "tts-ops-agent",
-  "version": "0.1.0",
-  "description": "AI API 算力成本治理与客户健康度监控 Agent（内置语音/内容 API 场景 · Router/Worker 解耦 + SQLite 持久化 + 跨会话记忆防误杀）",
+  "version": "0.2.0",
+  "description": "AI API 全链路漏斗监测与算力治理 Agent（高失败/未下载 Badcase 雷达 + 本地 CSV 导入 + 跨会话记忆防误杀与干预复测）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",
@@ -11,6 +11,7 @@
     "chat": "tsx src/index.ts chat",
     "memory:list": "tsx src/index.ts memory list",
     "test:memory": "tsx src/tests/memoryLoop.test.ts",
+    "test:funnel": "tsx src/tests/funnelLoop.test.ts",
     "daemon": "tsx src/index.ts daemon",
     "watchdog:test": "tsx src/index.ts watchdog-test",
     "typecheck": "tsc --noEmit"

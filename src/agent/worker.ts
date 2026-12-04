@@ -106,7 +106,10 @@ export class OpsWorker {
         const summaryCounts: Record<EffectiveTier, number> = {
           建议关停: 0,
           空耗预警: 0,
+          高失败预警: 0,
+          低下载预警: 0,
           宽限期观察: 0,
+          干预复测观察: 0,
           潜力观察: 0,
           健康高产: 0,
           常规平稳: 0,
@@ -114,6 +117,31 @@ export class OpsWorker {
         for (const item of evaluations) {
           summaryCounts[item.effective_tier]++;
         }
+
+        const totalTasksSubmitted = evaluations.reduce(
+          (s, e) => s + e.latest_tasks_submitted,
+          0
+        );
+        const totalTasksFailed = evaluations.reduce(
+          (s, e) => s + e.latest_tasks_failed,
+          0
+        );
+        const totalTasksSucceeded = evaluations.reduce(
+          (s, e) => s + e.latest_tasks_succeeded,
+          0
+        );
+        const totalTasksDownloaded = evaluations.reduce(
+          (s, e) => s + e.latest_tasks_downloaded,
+          0
+        );
+        const overallFailureRate =
+          totalTasksSubmitted > 0
+            ? Number(((totalTasksFailed / totalTasksSubmitted) * 100).toFixed(1))
+            : 0;
+        const overallDownloadRate =
+          totalTasksSucceeded > 0
+            ? Number(((totalTasksDownloaded / totalTasksSucceeded) * 100).toFixed(1))
+            : 0;
 
         const result: InspectionResult = {
           taskId: pending.id,
@@ -124,6 +152,12 @@ export class OpsWorker {
           totalCustomers: evaluations.length,
           totalCharsUsed: evaluations.reduce((s, e) => s + e.latest_chars_used, 0),
           totalVideoViews: evaluations.reduce((s, e) => s + e.latest_video_views, 0),
+          totalTasksSubmitted,
+          totalTasksFailed,
+          totalTasksSucceeded,
+          totalTasksDownloaded,
+          overallFailureRate,
+          overallDownloadRate,
           summaryCounts,
           evaluations,
           healthReportMarkdown: generated.healthReportMarkdown,

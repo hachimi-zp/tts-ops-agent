@@ -6,7 +6,7 @@ import { config } from "../config.js";
 let dbInstance: DatabaseSync | null = null;
 
 /**
- * 获取本地 SQLite 数据库连接（单例），并自动初始化表结构
+ * 获取本地 SQLite 数据库连接（单例），并自动初始化/平滑迁移表结构
  */
 export function getDb(customPath?: string): DatabaseSync {
   if (dbInstance && !customPath) {
@@ -33,10 +33,33 @@ export function getDb(customPath?: string): DatabaseSync {
 }
 
 /**
+ * 兼容旧版本本地数据库：自动补充 v0.2 全链路生成漏斗字段
+ */
+function migrateUsageColumns(db: DatabaseSync): void {
+  const cols = db
+    .prepare("PRAGMA table_info(api_usage_weekly)")
+    .all() as unknown as Array<{ name: string }>;
+  const existing = new Set(cols.map((c) => c.name));
+
+  const funnelColumns: Array<[string, string]> = [
+    ["tasks_submitted", "INTEGER NOT NULL DEFAULT 0"],
+    ["tasks_failed", "INTEGER NOT NULL DEFAULT 0"],
+    ["tasks_succeeded", "INTEGER NOT NULL DEFAULT 0"],
+    ["tasks_downloaded", "INTEGER NOT NULL DEFAULT 0"],
+  ];
+
+  for (const [colName, colDef] of funnelColumns) {
+    if (!existing.has(colName)) {
+      db.exec(`ALTER TABLE api_usage_weekly ADD COLUMN ${colName} ${colDef};`);
+    }
+  }
+}
+
+/**
  * 初始化核心业务表：
- * 1. api_usage_weekly - 客户每周 TTS 消耗与视频分发量
+ * 1. api_usage_weekly - 客户周期消耗、分发与生成/失败/下载漏斗数据
  * 2. tasks            - 异步巡检任务队列与状态机
- * 3. memory_rules     - 跨周业务记忆（宽限期、豁免规则与有效期）
+ * 3. memory_rules     - 跨周期业务记忆（宽限豁免、干预复测观察与有效期）
  */
 export function initSchema(db: DatabaseSync): void {
   db.exec(`
@@ -48,6 +71,10 @@ export function initSchema(db: DatabaseSync): void {
       week_label TEXT NOT NULL,
       chars_used INTEGER NOT NULL,
       video_views INTEGER NOT NULL,
+      tasks_submitted INTEGER NOT NULL DEFAULT 0,
+      tasks_failed INTEGER NOT NULL DEFAULT 0,
+      tasks_succeeded INTEGER NOT NULL DEFAULT 0,
+      tasks_downloaded INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(ak_id, week_label)
     );
@@ -85,4 +112,6 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_memory_ak_active
       ON memory_rules(ak_id, is_active);
   `);
+
+  migrateUsageColumns(db);
 }

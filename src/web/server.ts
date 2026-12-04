@@ -8,6 +8,8 @@ import { OpsWorker } from "../agent/worker.js";
 import { TaskWatchdog } from "../agent/watchdog.js";
 import { startWeeklyScheduler } from "../scheduler/cron.js";
 import { evaluateCustomers } from "../rules/healthClassifier.js";
+import { importUsageCsv, SAMPLE_CSV_TEMPLATE } from "../db/csvImporter.js";
+import { seedDatabase } from "../db/seed.js";
 import { pushToFeishuWebhook } from "../integrations/feishu.js";
 import { hasValidApiKey } from "../llm/client.js";
 import type {
@@ -44,7 +46,11 @@ function buildBdScriptCards(
   evaluations: CustomerEvaluation[]
 ): BdScriptCard[] {
   const abnormal = evaluations.filter(
-    (e) => e.raw_tier === "建议关停" || e.raw_tier === "空耗预警"
+    (e) =>
+      e.raw_tier === "建议关停" ||
+      e.raw_tier === "空耗预警" ||
+      e.raw_tier === "高失败预警" ||
+      e.raw_tier === "低下载预警"
   );
   const byBd = new Map<string, CustomerEvaluation[]>();
   for (const item of abnormal) {
@@ -56,42 +62,44 @@ function buildBdScriptCards(
   const cards: BdScriptCard[] = [];
   for (const [bdName, items] of byBd.entries()) {
     const lines: string[] = [
-      `@${bdName} 辛苦同步一下 ${weekLabel} 周 TTS API 算力巡检情况，您名下有 ${items.length} 家客户触发了高耗低播规则，麻烦帮忙核实：`,
+      `@${bdName} 辛苦同步一下 ${weekLabel} 周 AI API 漏斗与算力巡检情况，您名下有 ${items.length} 家客户触发异常预警，麻烦协同排查跟进：`,
       "",
     ];
     let idx = 1;
     for (const c of items) {
-      if (c.effective_tier === "建议关停") {
+      if (c.effective_tier === "高失败预警") {
+        lines.push(
+          `${idx}. 【高失败排查】${c.customer_name}（AK: ${c.ak_id}）：本周发起生成 ${c.latest_tasks_submitted} 次，失败 ${c.latest_tasks_failed} 次（失败率 ${c.failure_rate}%），硬失败流失风险高。建议先联动研发查超时/限流或素材报错日志，再向客户同步避坑规范。`
+        );
+      } else if (c.effective_tier === "低下载预警") {
+        lines.push(
+          `${idx}. 【生成未下载 / Badcase 挽留】${c.customer_name}（AK: ${c.ak_id}）：本周生成成功 ${c.latest_tasks_succeeded} 次但仅下载 ${c.latest_tasks_downloaded} 次（下载率 ${c.download_rate}%），疑似效果不满意。建议抽检未导出样本定位 Badcase，并主动回访提供教程或积分补偿防流失。`
+        );
+      } else if (c.effective_tier === "建议关停") {
         lines.push(
           `${idx}. 【建议关停】${c.customer_name}（AK: ${c.ak_id}）：本周消耗 ${fmtNum(
             c.latest_chars_used
-          )} 字符，视频分发仅 ${fmtNum(c.latest_video_views)}，已连续 ${
+          )}，分发仅 ${fmtNum(c.latest_video_views)}，已连续 ${
             c.consecutive_anomaly_weeks
-          } 周出现大额空耗。按算力治理规范，若无特殊业务上线计划，计划 24 小时后执行限流/关停；如客户确有在研项目需申请宽限，请回复原因及预计上线周次，我这边录入豁免记忆。`
+          } 周空耗。若无特殊上线计划拟 24 小时后限流/关停；如需申请宽限请回复原因及截止周次。`
         );
       } else if (c.effective_tier === "空耗预警") {
         lines.push(
-          `${idx}. 【空耗预警】${c.customer_name}（AK: ${c.ak_id}）：本周首次出现异常，消耗高达 ${fmtNum(
+          `${idx}. 【空耗预警】${c.customer_name}（AK: ${c.ak_id}）：本周首次大额空耗（消耗 ${fmtNum(
             c.latest_chars_used
-          )} 字符但分发量为 ${fmtNum(
-            c.latest_video_views
-          )}（连续异常 ${c.consecutive_anomaly_weeks} 周）。麻烦 48 小时内联系客户确认是否为脚本重试异常或内容尚未发布，避免下周触发关停阈值。`
+          )}，分发 ${fmtNum(c.latest_video_views)}），麻烦 48 小时内联系确认是否为异常重试或尚未上线。`
         );
       } else {
         const rule = c.active_memory_rule;
         lines.push(
-          `${idx}. 【宽限期观察】${c.customer_name}（AK: ${c.ak_id}）：本周消耗 ${fmtNum(
-            c.latest_chars_used
-          )} 字符、分发 ${fmtNum(c.latest_video_views)}（连续异常 ${
-            c.consecutive_anomaly_weeks
-          } 周）。系统已命中跨周豁免规则（${rule?.reason || "BD 已报备宽限"}，宽限至 ${
+          `${idx}. 【${c.effective_tier}】${c.customer_name}（AK: ${c.ak_id}）：已命中跨周期记忆（${rule?.reason || "已介入跟进"}，有效期至 ${
             rule?.valid_until || "-"
-          }），本周自动暂缓关停，烦请同步下上线进展~`
+          }），本周失败率 ${c.failure_rate}%、下载率 ${c.download_rate}%，烦请同步下最新进展~`
         );
       }
       idx++;
     }
-    lines.push("", "感谢配合，有任何客户特殊背景随时告诉我，我会同步写入巡检记忆库！");
+    lines.push("", "如有客户特殊背景或挽留动作，直接发给巡检助手写入记忆库，下周自动追踪恢复效果！");
 
     cards.push({
       bd_name: bdName,
@@ -147,15 +155,34 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const { weekLabel, evaluations } = evaluateCustomers(usageRows, activeMemoryRows);
   const totalCharsUsed = evaluations.reduce((s, e) => s + e.latest_chars_used, 0);
   const totalVideoViews = evaluations.reduce((s, e) => s + e.latest_video_views, 0);
+  const totalTasksSubmitted = evaluations.reduce((s, e) => s + e.latest_tasks_submitted, 0);
+  const totalTasksFailed = evaluations.reduce((s, e) => s + e.latest_tasks_failed, 0);
+  const totalTasksSucceeded = evaluations.reduce((s, e) => s + e.latest_tasks_succeeded, 0);
+  const totalTasksDownloaded = evaluations.reduce((s, e) => s + e.latest_tasks_downloaded, 0);
+  const overallFailureRate =
+    totalTasksSubmitted > 0
+      ? Number(((totalTasksFailed / totalTasksSubmitted) * 100).toFixed(1))
+      : 0;
+  const overallDownloadRate =
+    totalTasksSucceeded > 0
+      ? Number(((totalTasksDownloaded / totalTasksSucceeded) * 100).toFixed(1))
+      : 0;
 
   const shutdownList = evaluations.filter((e) => e.effective_tier === "建议关停");
   const warningList = evaluations.filter((e) => e.effective_tier === "空耗预警");
+  const highFailList = evaluations.filter((e) => e.effective_tier === "高失败预警");
+  const lowDlList = evaluations.filter((e) => e.effective_tier === "低下载预警");
   const graceList = evaluations.filter((e) => e.effective_tier === "宽限期观察");
+  const interventionList = evaluations.filter((e) => e.effective_tier === "干预复测观察");
   const potentialList = evaluations.filter((e) => e.effective_tier === "潜力观察");
   const healthyList = evaluations.filter((e) => e.effective_tier === "健康高产");
 
   const abnormalRawList = evaluations.filter(
-    (e) => e.raw_tier === "建议关停" || e.raw_tier === "空耗预警"
+    (e) =>
+      e.raw_tier === "建议关停" ||
+      e.raw_tier === "空耗预警" ||
+      e.raw_tier === "高失败预警" ||
+      e.raw_tier === "低下载预警"
   );
   const highRiskChars = [...shutdownList, ...warningList].reduce(
     (s, e) => s + e.latest_chars_used,
@@ -178,10 +205,19 @@ function buildDashboardSnapshot(router: OpsRouter) {
       totalCustomers: evaluations.length,
       totalCharsUsed,
       totalVideoViews,
+      totalTasksSubmitted,
+      totalTasksFailed,
+      totalTasksSucceeded,
+      totalTasksDownloaded,
+      overallFailureRate,
+      overallDownloadRate,
       abnormalCustomerCount: abnormalRawList.length,
       shutdownCount: shutdownList.length,
       warningCount: warningList.length,
+      highFailCount: highFailList.length,
+      lowDownloadCount: lowDlList.length,
       graceCount: graceList.length,
+      interventionCount: interventionList.length,
       potentialCount: potentialList.length,
       healthyCount: healthyList.length,
       highRiskChars,
@@ -256,6 +292,50 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       if (method === "GET" && pathname === "/api/dashboard") {
         const snapshot = buildDashboardSnapshot(router);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/import-template") {
+        res.writeHead(200, {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="ai_ops_funnel_template.csv"',
+          "Cache-Control": "no-store",
+        });
+        res.end("\uFEFF" + SAMPLE_CSV_TEMPLATE + "\n");
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-csv") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as { csvText?: string; mode?: "upsert" | "replace" })
+          : {};
+        const csvText = (body.csvText || "").trim();
+        if (!csvText) {
+          sendJson(res, 400, { ok: false, error: "CSV 内容不能为空" });
+          return;
+        }
+        const mode = body.mode === "replace" ? "replace" : "upsert";
+        const result = importUsageCsv(csvText, mode);
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          ack,
+          message: `成功导入 ${result.importedRows} 行记录（${result.uniqueCustomers} 家客户，周次：${result.weeks.join("、")}），已自动派发巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/reset-seed") {
+        const stats = seedDatabase(true);
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          ...stats,
+          ack,
+          message: `已重置为内置演示数据集（${stats.customers} 家客户，${stats.rows} 条记录），并触发重新巡检`,
+        });
         return;
       }
 

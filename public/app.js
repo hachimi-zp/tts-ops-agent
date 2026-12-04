@@ -41,19 +41,33 @@ function fmtTime(iso) {
   });
 }
 
+function fmtDeltaTag(delta, lowerIsBetter) {
+  if (delta === null || delta === undefined) return "";
+  const sign = delta > 0 ? "+" : "";
+  const text = `${sign}${Number(delta).toFixed(1)}%`;
+  if (delta === 0) {
+    return `<span class="delta-tag delta-neutral">0%</span>`;
+  }
+  const isGood = lowerIsBetter ? delta < 0 : delta > 0;
+  return `<span class="delta-tag ${isGood ? "delta-good" : "delta-bad"}">${text}</span>`;
+}
+
 function showToast(message, type = "info") {
   const container = document.getElementById("toastContainer");
   const el = document.createElement("div");
   el.className = `toast ${type === "success" ? "toast-success" : type === "error" ? "toast-error" : ""}`;
   el.textContent = message;
   container.appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), 3600);
 }
 
 function getTierBadge(tier) {
   const map = {
     建议关停: ["badge-shutdown", "🔴 建议关停"],
+    高失败预警: ["badge-highfail", "💥 高失败预警"],
+    低下载预警: ["badge-lowdl", "🔍 低下载预警"],
     空耗预警: ["badge-warning", "🟠 空耗预警"],
+    干预复测观察: ["badge-intervention", "🩺 干预复测观察"],
     宽限期观察: ["badge-grace", "🟣 宽限期观察"],
     潜力观察: ["badge-potential", "🌟 潜力观察"],
     健康高产: ["badge-healthy", "🟢 健康高产"],
@@ -170,21 +184,22 @@ function renderDashboard(data) {
       : `本地演示引擎 (${data.system.model})`;
 
   // KPI Cards
-  document.getElementById("kpiTotalChars").textContent = fmtWan(data.kpi.totalCharsUsed);
+  const kpi = data.kpi;
+  document.getElementById("kpiTotalChars").textContent = fmtWan(kpi.totalCharsUsed);
   document.getElementById("kpiTotalCustomers").textContent =
-    `覆盖 ${data.kpi.totalCustomers} 家客户 · 精确 ${fmtNum(data.kpi.totalCharsUsed)} 字符`;
+    `覆盖 ${kpi.totalCustomers} 家客户 · 总分发 ${fmtWan(kpi.totalVideoViews)} · 健康/潜力 ${kpi.healthyCount + kpi.potentialCount} 家`;
 
-  document.getElementById("kpiTotalViews").textContent = fmtWan(data.kpi.totalVideoViews);
-  document.getElementById("kpiHealthySub").textContent =
-    `健康高产 ${data.kpi.healthyCount} 家 · 潜力观察 ${data.kpi.potentialCount} 家`;
+  document.getElementById("kpiFailureRate").textContent = `${kpi.overallFailureRate}%`;
+  document.getElementById("kpiFailureSub").textContent =
+    `失败 ${fmtNum(kpi.totalTasksFailed)} / 发起 ${fmtNum(kpi.totalTasksSubmitted)} 次 · 高失败预警 ${kpi.highFailCount} 家`;
 
-  document.getElementById("kpiAbnormalCount").textContent = `${data.kpi.abnormalCustomerCount} 家`;
-  document.getElementById("kpiWasteRatio").textContent =
-    `空耗预警 ${data.kpi.warningCount} 家 · 高风险算力占 ${data.kpi.wasteRatio}%`;
+  document.getElementById("kpiDownloadRate").textContent = `${kpi.overallDownloadRate}%`;
+  document.getElementById("kpiDownloadSub").textContent =
+    `下载 ${fmtNum(kpi.totalTasksDownloaded)} / 成功 ${fmtNum(kpi.totalTasksSucceeded)} 次 · 低下载预警 ${kpi.lowDownloadCount} 家`;
 
-  document.getElementById("kpiShutdownCount").textContent = `${data.kpi.shutdownCount} 家`;
+  document.getElementById("kpiShutdownCount").textContent = `${kpi.shutdownCount} / ${kpi.warningCount} 家`;
   document.getElementById("kpiGraceSub").textContent =
-    `跨周记忆防误杀豁免：${data.kpi.graceCount} 家`;
+    `空耗占 ${kpi.wasteRatio}% · 宽限 ${kpi.graceCount} 家 · 干预复测 ${kpi.interventionCount} 家`;
 
   renderCustomerTable();
   renderWeeklyReport();
@@ -200,27 +215,43 @@ function renderCustomerTable() {
   );
 
   if (list.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">当前筛选条件下暂无客户数据</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">当前筛选条件下暂无客户数据</td></tr>`;
     return;
   }
 
   tbody.innerHTML = list
-    .map(
-      (c) => `
+    .map((c) => {
+      const failBad = c.latest_tasks_submitted >= 10 && c.failure_rate >= 25;
+      const dlBad = c.latest_tasks_succeeded >= 10 && c.download_rate < 25;
+      return `
       <tr>
         <td>
           <div class="customer-name">${escapeHtml(c.customer_name)}</div>
           <span class="ak-code">${escapeHtml(c.ak_id)}</span>
         </td>
         <td>${escapeHtml(c.bd_name)}</td>
-        <td class="num">${fmtNum(c.latest_chars_used)}</td>
-        <td class="num">${fmtNum(c.latest_video_views)}</td>
+        <td class="num">
+          <div class="metric-main ${failBad ? "metric-bad" : ""}">
+            ${c.failure_rate}%${fmtDeltaTag(c.failure_rate_delta, true)}
+          </div>
+          <div class="metric-sub">${fmtNum(c.latest_tasks_failed)} / ${fmtNum(c.latest_tasks_submitted)}</div>
+        </td>
+        <td class="num">
+          <div class="metric-main ${dlBad ? "metric-warn" : c.download_rate >= 65 ? "metric-good" : ""}">
+            ${c.download_rate}%${fmtDeltaTag(c.download_rate_delta, false)}
+          </div>
+          <div class="metric-sub">${fmtNum(c.latest_tasks_downloaded)} / ${fmtNum(c.latest_tasks_succeeded)}</div>
+        </td>
+        <td class="num">
+          <div class="metric-main">${fmtWan(c.latest_chars_used)}</div>
+          <div class="metric-sub">分发 ${fmtWan(c.latest_video_views)}</div>
+        </td>
         <td class="center">${c.consecutive_anomaly_weeks > 0 ? `${c.consecutive_anomaly_weeks} 周` : "-"}</td>
         <td>${getTierBadge(c.effective_tier)}</td>
         <td>${escapeHtml(c.recommended_action)}</td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 }
 
@@ -244,7 +275,7 @@ function renderBdScripts() {
   const cards = state.dashboard?.bdScriptCards || [];
 
   if (cards.length === 0) {
-    container.innerHTML = '<div class="empty-state">🎉 本周暂无异常消耗客户，无需 BD 沟通。</div>';
+    container.innerHTML = '<div class="empty-state">🎉 本周暂无漏斗或算力异常客户，无需 BD 沟通。</div>';
     return;
   }
 
@@ -263,9 +294,9 @@ function renderBdScripts() {
             <thead>
               <tr>
                 <th>客户名 / AK</th>
-                <th class="num">本周消耗</th>
-                <th class="num">分发量</th>
-                <th class="center">异常周数</th>
+                <th class="num">失败率</th>
+                <th class="num">下载率</th>
+                <th class="num">消耗 / 分发</th>
                 <th>当前状态</th>
               </tr>
             </thead>
@@ -275,9 +306,9 @@ function renderBdScripts() {
                   (c) => `
                 <tr>
                   <td><strong>${escapeHtml(c.customer_name)}</strong> <span class="ak-code">${escapeHtml(c.ak_id)}</span></td>
-                  <td class="num">${fmtNum(c.latest_chars_used)}</td>
-                  <td class="num">${fmtNum(c.latest_video_views)}</td>
-                  <td class="center">${c.consecutive_anomaly_weeks} 周</td>
+                  <td class="num">${c.failure_rate}% (${c.latest_tasks_failed}/${c.latest_tasks_submitted})</td>
+                  <td class="num">${c.download_rate}% (${c.latest_tasks_downloaded}/${c.latest_tasks_succeeded})</td>
+                  <td class="num">${fmtWan(c.latest_chars_used)} / ${fmtWan(c.latest_video_views)}</td>
                   <td>${getTierBadge(c.effective_tier)}</td>
                 </tr>
               `
@@ -332,27 +363,32 @@ function renderMemoriesList() {
 
   if (memories.length === 0) {
     container.innerHTML =
-      '<div class="empty-state">📭 当前暂无生效记忆规则。可在左侧对话窗口直接输入宽限期指令。</div>';
+      '<div class="empty-state">📭 当前暂无生效记忆规则。可在左侧对话窗口录入宽限期或 Badcase 干预复测观察。</div>';
     return;
   }
 
   container.innerHTML = memories
-    .map(
-      (m) => `
-      <div class="memory-item">
+    .map((m) => {
+      const isIntervention = m.rule_type === "intervention_watch";
+      const typeBadge = isIntervention
+        ? `<span class="badge badge-intervention">🩺 干预复测</span>`
+        : `<span class="badge badge-grace">🟣 宽限防误杀</span>`;
+      return `
+      <div class="memory-item ${isIntervention ? "memory-item-intervention" : ""}">
         <div>
           <div class="memory-item-title">
             <span>#${m.id} ${escapeHtml(m.customer_name)}</span>
             <span class="ak-code">${escapeHtml(m.ak_id)}</span>
-            <span class="badge ${m.status_label === "生效中" ? "badge-grace" : "badge-warning"}">${escapeHtml(m.status_label)}</span>
+            ${typeBadge}
+            <span class="badge ${m.status_label === "生效中" ? "badge-completed" : "badge-warning"}">${escapeHtml(m.status_label)}</span>
             <span class="badge badge-normal">截止 ${escapeHtml(m.valid_until)}</span>
           </div>
           <div class="memory-item-reason">${escapeHtml(m.reason)}</div>
         </div>
         <button class="btn btn-danger-ghost delete-memory-btn" data-id="${m.id}" type="button">删除</button>
       </div>
-    `
-    )
+    `;
+    })
     .join("");
 
   container.querySelectorAll(".delete-memory-btn").forEach((btn) => {
@@ -369,6 +405,23 @@ async function fetchDashboard() {
   const data = await resp.json();
   renderDashboard(data);
   return data;
+}
+
+async function pollUntilTaskComplete(taskId, successToast) {
+  for (let i = 0; i < 25; i++) {
+    const snap = await fetchDashboard();
+    const target = snap.tasks.find((t) => t.id === taskId);
+    if (target && (target.status === "completed" || target.status === "failed")) {
+      if (target.status === "completed") {
+        showToast(successToast || "巡检完成，看板与报告已刷新！", "success");
+      } else {
+        showToast(`任务失败：${target.error_message}`, "error");
+      }
+      return target;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return null;
 }
 
 function appendChatMessage(role, text) {
@@ -401,23 +454,12 @@ async function triggerInspection() {
     appendChatMessage("agent", `📨 [Router 秒级受理] ${data.ack.message}`);
     showToast(`工单 ${data.ack.taskId} 已派发至 Worker`, "success");
 
-    // 轮询等待 Worker 完成并刷新整个控制台
-    for (let i = 0; i < 20; i++) {
-      const snap = await fetchDashboard();
-      const target = snap.tasks.find((t) => t.id === data.ack.taskId);
-      if (target && (target.status === "completed" || target.status === "failed")) {
-        if (target.status === "completed") {
-          appendChatMessage(
-            "agent",
-            `✅ [Worker 执行完毕] 工单 ${target.id} 已完成！右侧【最新周度报告】和【BD 沟通话术】已自动刷新。`
-          );
-          showToast("周度巡检完成，报告已更新！", "success");
-        } else {
-          showToast(`任务失败：${target.error_message}`, "error");
-        }
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 400));
+    const done = await pollUntilTaskComplete(data.ack.taskId, "周度巡检完成，报告已更新！");
+    if (done?.status === "completed") {
+      appendChatMessage(
+        "agent",
+        `✅ [Worker 执行完毕] 工单 ${done.id} 已完成！右侧【漏斗与客户分级明细】【最新全链路周报】和【排查/挽留话术】已自动刷新。`
+      );
     }
   } catch (err) {
     showToast(err.message, "error");
@@ -451,8 +493,8 @@ async function sendChatMessage(message) {
     if (data.intent === "add_memory" || data.intent === "delete_memory" || data.intent === "purge_expired_memory") {
       showToast("业务记忆库已更新，正在刷新客户分级...", "success");
       await fetchDashboard();
-    } else if (data.intent === "trigger_inspection") {
-      setTimeout(() => void fetchDashboard(), 800);
+    } else if (data.intent === "trigger_inspection" && data.taskAck?.taskId) {
+      await pollUntilTaskComplete(data.taskAck.taskId, "巡检完成，报告已更新！");
     }
   } catch (err) {
     appendChatMessage("agent", `❌ 处理失败：${err.message}`);
@@ -497,6 +539,97 @@ async function runWatchdogDemo() {
     await fetchDashboard();
   } catch (err) {
     showToast(err.message, "error");
+  }
+}
+
+async function resetSeedData() {
+  if (!window.confirm("确定要重置为内置的 19 家仿真演示数据集吗？当前导入的自定义 CSV 数据将被覆盖。")) {
+    return;
+  }
+  const btn = document.getElementById("resetSeedBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/reset-seed", { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "重置失败");
+    appendChatMessage("agent", `🔄 ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "演示数据已重置并完成重新巡检！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- CSV Import Modal ---
+function openCsvModal() {
+  document.getElementById("csvImportModal").classList.remove("hidden");
+}
+
+function closeCsvModal() {
+  document.getElementById("csvImportModal").classList.add("hidden");
+}
+
+function handleCsvFileSelected(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("csvPasteArea").value = String(reader.result || "");
+    document.getElementById("csvFileNameHint").textContent = `已加载文件：${file.name}（${(
+      file.size / 1024
+    ).toFixed(1)} KB）`;
+    showToast(`已读取 ${file.name}，确认无误后点击导入`, "success");
+  };
+  reader.onerror = () => {
+    showToast("读取本地 CSV 文件失败", "error");
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+async function executeCsvImport() {
+  const csvText = document.getElementById("csvPasteArea").value.trim();
+  if (!csvText) {
+    showToast("请先选择 CSV 文件或粘贴 CSV 内容", "error");
+    return;
+  }
+  const modeInput = document.querySelector('input[name="csvMode"]:checked');
+  const mode = modeInput ? modeInput.value : "upsert";
+
+  const btn = document.getElementById("csvConfirmImportBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在导入并巡检...";
+
+  try {
+    const resp = await fetch("/api/import-csv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csvText, mode }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || "CSV 导入失败");
+    }
+
+    closeCsvModal();
+    appendChatMessage("agent", `📥 [本地 CSV 导入成功] ${data.message}`);
+    if (data.warnings && data.warnings.length > 0) {
+      appendChatMessage("agent", `⚠️ 导入提示：\n- ${data.warnings.join("\n- ")}`);
+    }
+
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, `已导入 ${data.importedRows} 行并完成全链路巡检！`);
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📥 导入并立即巡检";
   }
 }
 
@@ -590,8 +723,9 @@ function initEvents() {
     });
   });
 
-  // Inspect Button
+  // Inspect & Reset Buttons
   document.getElementById("runInspectBtn").addEventListener("click", () => void triggerInspection());
+  document.getElementById("resetSeedBtn").addEventListener("click", () => void resetSeedData());
 
   // Chat Form & Quick Chips
   document.getElementById("chatForm").addEventListener("submit", (e) => {
@@ -624,6 +758,34 @@ function initEvents() {
   });
   document.getElementById("watchdogTestBtn").addEventListener("click", () => void runWatchdogDemo());
   document.getElementById("cleanMemoryBtn").addEventListener("click", () => void cleanExpiredMemories());
+
+  // CSV Modal Controls
+  const dropzone = document.getElementById("csvDropzone");
+  const fileInput = document.getElementById("csvFileInput");
+  document.getElementById("csvImportOpenBtn").addEventListener("click", openCsvModal);
+  document.getElementById("csvModalClose").addEventListener("click", closeCsvModal);
+  document.getElementById("csvCancelBtn").addEventListener("click", closeCsvModal);
+  document.getElementById("csvConfirmImportBtn").addEventListener("click", () => void executeCsvImport());
+  document.getElementById("csvImportModal").addEventListener("click", (e) => {
+    if (e.target.id === "csvImportModal") closeCsvModal();
+  });
+
+  dropzone.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleCsvFileSelected(file);
+  });
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("dragover");
+  });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleCsvFileSelected(file);
+  });
 
   // Feishu Modal Controls
   document.getElementById("feishuConfigBtn").addEventListener("click", () => openFeishuModal(false));
