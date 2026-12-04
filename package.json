@@ -1,7 +1,7 @@
 {
   "name": "tts-ops-agent",
   "version": "0.1.0",
-  "description": "TTS API 客户健康度监控与算力成本治理助手（Router/Worker 解耦 + SQLite 持久化 + 跨会话记忆）",
+  "description": "AI API 算力成本治理与客户健康度监控 Agent（内置语音/内容 API 场景 · Router/Worker 解耦 + SQLite 持久化 + 跨会话记忆防误杀）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",
