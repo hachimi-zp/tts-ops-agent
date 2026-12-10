@@ -8,14 +8,23 @@ import { OpsWorker } from "../agent/worker.js";
 import { TaskWatchdog } from "../agent/watchdog.js";
 import { startWeeklyScheduler } from "../scheduler/cron.js";
 import { evaluateCustomers } from "../rules/healthClassifier.js";
+import {
+  getRuleThresholds,
+  resetRuleThresholds,
+  updateRuleThresholds,
+} from "../rules/ruleConfigService.js";
 import { importUsageCsv, SAMPLE_CSV_TEMPLATE } from "../db/csvImporter.js";
 import { seedDatabase } from "../db/seed.js";
-import { pushToFeishuWebhook } from "../integrations/feishu.js";
+import {
+  handleFeishuCardCallback,
+  pushToFeishuWebhook,
+} from "../integrations/feishu.js";
 import { hasValidApiKey } from "../llm/client.js";
 import type {
   CustomerEvaluation,
   InspectionResult,
   MemoryRuleRow,
+  RuleThresholds,
   TaskRow,
   UsageRow,
 } from "../types.js";
@@ -185,7 +194,13 @@ function buildDashboardSnapshot(router: OpsRouter) {
     .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
     .all() as unknown as MemoryRuleRow[];
 
-  const { weekLabel, evaluations } = evaluateCustomers(usageRows, activeMemoryRows);
+  const ruleThresholds = getRuleThresholds();
+  const { weekLabel, evaluations } = evaluateCustomers(
+    usageRows,
+    activeMemoryRows,
+    undefined,
+    ruleThresholds
+  );
   const totalCharsUsed = evaluations.reduce((s, e) => s + e.latest_chars_used, 0);
   const totalVideoViews = evaluations.reduce((s, e) => s + e.latest_video_views, 0);
   const totalTasksSubmitted = evaluations.reduce((s, e) => s + e.latest_tasks_submitted, 0);
@@ -234,6 +249,7 @@ function buildDashboardSnapshot(router: OpsRouter) {
 
   return {
     weekLabel,
+    ruleThresholds,
     kpi: {
       totalCustomers: evaluations.length,
       totalCharsUsed,
@@ -325,6 +341,37 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       if (method === "GET" && pathname === "/api/dashboard") {
         const snapshot = buildDashboardSnapshot(router);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/rules") {
+        sendJson(res, 200, { ok: true, ruleThresholds: getRuleThresholds() });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/rules") {
+        const raw = await readRequestBody(req);
+        const body = raw ? (JSON.parse(raw) as Partial<RuleThresholds>) : {};
+        const updated = updateRuleThresholds(body);
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          ruleThresholds: updated,
+          ack,
+          message: `业务分级阈值已更新并持久化，已派发重新巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/rules/reset") {
+        const reset = resetRuleThresholds();
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          ruleThresholds: reset,
+          ack,
+          message: `已恢复默认分级阈值，并派发重新巡检工单 ${ack.taskId}`,
+        });
         return;
       }
 
@@ -462,6 +509,14 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
 
         const outcome = await pushToFeishuWebhook(webhookUrl, latest);
         sendJson(res, 200, { ok: true, ...outcome });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/feishu/callback") {
+        const raw = await readRequestBody(req);
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const result = handleFeishuCardCallback(body, router);
+        sendJson(res, result.statusCode, result.body);
         return;
       }
 

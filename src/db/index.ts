@@ -111,6 +111,12 @@ export function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_memory_ak_active
       ON memory_rules(ak_id, is_active);
+
+    CREATE TABLE IF NOT EXISTS rule_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      config_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateUsageColumns(db);

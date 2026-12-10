@@ -5,32 +5,49 @@ import type {
   HealthTier,
   MemoryRuleRow,
   RiskTag,
+  RuleThresholds,
   UsageRow,
 } from "../types.js";
+import { DEFAULT_RULE_THRESHOLDS } from "./ruleConfigService.js";
 import { isNextIsoWeek, isoWeekToDateRange, parseIsoWeek } from "./weekUtils.js";
 
 /**
  * 判定单周是否属于“高耗低播（算力空耗）”
- * 规则：chars_used > 300,000 且 video_views < 1,000
  */
-export function isHighBurnLowView(charsUsed: number, videoViews: number): boolean {
-  return charsUsed > 300_000 && videoViews < 1_000;
+export function isHighBurnLowView(
+  charsUsed: number,
+  videoViews: number,
+  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
+): boolean {
+  return charsUsed > thresholds.highBurnCharsThreshold && videoViews < thresholds.lowViewThreshold;
 }
 
 /**
  * 判定单周是否属于“高失败预警（硬失败/超时流失高危）”
- * 规则：周度发起生成 >= 10 次且失败率 >= 25%
  */
-export function isHighFailureRate(submitted: number, failed: number): boolean {
-  return submitted >= 10 && failed / submitted >= 0.25;
+export function isHighFailureRate(
+  submitted: number,
+  failed: number,
+  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
+): boolean {
+  return (
+    submitted >= thresholds.minSubmittedForFailureRate &&
+    (failed / submitted) * 100 >= thresholds.highFailureRatePct
+  );
 }
 
 /**
  * 判定单周是否属于“低下载预警（生成未下载 · 效果不满/Badcase 雷达）”
- * 规则：周度生成成功 >= 10 次且下载转化率 < 25%
  */
-export function isLowDownloadRate(succeeded: number, downloaded: number): boolean {
-  return succeeded >= 10 && downloaded / succeeded < 0.25;
+export function isLowDownloadRate(
+  succeeded: number,
+  downloaded: number,
+  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
+): boolean {
+  return (
+    succeeded >= thresholds.minSucceededForDownloadRate &&
+    (downloaded / succeeded) * 100 < thresholds.lowDownloadRatePct
+  );
 }
 
 function calcPct(numerator: number, denominator: number): number {
@@ -76,7 +93,8 @@ export function isRuleValidForWeek(validUntil: string, targetWeek: string): bool
 export function evaluateCustomers(
   rows: UsageRow[],
   memoryRules: MemoryRuleRow[],
-  specifiedWeek?: string
+  specifiedWeek?: string,
+  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
 ): { weekLabel: string; evaluations: CustomerEvaluation[] } {
   if (rows.length === 0) {
     return { weekLabel: specifiedWeek || "N/A", evaluations: [] };
@@ -156,7 +174,7 @@ export function evaluateCustomers(
       ) {
         break;
       }
-      if (isHighBurnLowView(item.chars_used, item.video_views)) {
+      if (isHighBurnLowView(item.chars_used, item.video_views, thresholds)) {
         consecutiveAnomalyWeeks++;
       } else {
         break;
@@ -164,12 +182,12 @@ export function evaluateCustomers(
     }
 
     // 并行评估三类风险信号并生成多标签
-    const highFailure = isHighFailureRate(latestSubmitted, latestFailed);
-    const lowDownload = isLowDownloadRate(latestSucceeded, latestDownloaded);
+    const highFailure = isHighFailureRate(latestSubmitted, latestFailed, thresholds);
+    const lowDownload = isLowDownloadRate(latestSucceeded, latestDownloaded, thresholds);
     const riskTags: RiskTag[] = [];
-    if (consecutiveAnomalyWeeks >= 2) {
+    if (consecutiveAnomalyWeeks >= thresholds.shutdownConsecutiveWeeks) {
       riskTags.push("算力空耗-连续异常");
-    } else if (consecutiveAnomalyWeeks === 1) {
+    } else if (consecutiveAnomalyWeeks >= 1) {
       riskTags.push("算力空耗-首次预警");
     }
     if (highFailure) {
@@ -183,10 +201,10 @@ export function evaluateCustomers(
     let rawTier: HealthTier;
     let churnRiskSignal: ChurnRiskSignal = "无明显风险";
 
-    if (consecutiveAnomalyWeeks >= 2) {
+    if (consecutiveAnomalyWeeks >= thresholds.shutdownConsecutiveWeeks) {
       rawTier = "建议关停";
       churnRiskSignal = "算力空耗风险";
-    } else if (consecutiveAnomalyWeeks === 1) {
+    } else if (consecutiveAnomalyWeeks >= 1) {
       rawTier = "空耗预警";
       churnRiskSignal = "算力空耗风险";
     } else if (highFailure) {
@@ -195,9 +213,15 @@ export function evaluateCustomers(
     } else if (lowDownload) {
       rawTier = "低下载预警";
       churnRiskSignal = "效果不满/Badcase流失风险";
-    } else if (latest.chars_used >= 200_000 && latest.video_views >= 50_000) {
+    } else if (
+      latest.chars_used >= thresholds.healthyCharsThreshold &&
+      latest.video_views >= thresholds.healthyViewsThreshold
+    ) {
       rawTier = "健康高产";
-    } else if (latest.chars_used < 100_000 && latest.video_views >= 50_000) {
+    } else if (
+      latest.chars_used < thresholds.potentialMaxCharsThreshold &&
+      latest.video_views >= thresholds.potentialViewsThreshold
+    ) {
       rawTier = "潜力观察";
     } else {
       rawTier = "常规平稳";

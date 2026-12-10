@@ -61,6 +61,20 @@ export type RiskTag =
   | "硬失败预警"
   | "低下载Badcase";
 
+export interface RuleThresholds {
+  highBurnCharsThreshold: number;
+  lowViewThreshold: number;
+  shutdownConsecutiveWeeks: number;
+  minSubmittedForFailureRate: number;
+  highFailureRatePct: number;
+  minSucceededForDownloadRate: number;
+  lowDownloadRatePct: number;
+  healthyCharsThreshold: number;
+  healthyViewsThreshold: number;
+  potentialMaxCharsThreshold: number;
+  potentialViewsThreshold: number;
+}
+
 export interface CustomerEvaluation {
   ak_id: string;
   customer_name: string;

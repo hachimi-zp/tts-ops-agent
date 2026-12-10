@@ -6,7 +6,9 @@ import {
   extractRouterIntentWithLlm,
   type ExtractedMemoryIntent,
 } from "../llm/client.js";
+import type { ToolCallTrace } from "./tools.js";
 import { evaluateCustomers } from "../rules/healthClassifier.js";
+import { getRuleThresholds } from "../rules/ruleConfigService.js";
 import {
   MemoryService,
   addWeeksToLabel,
@@ -30,6 +32,7 @@ export interface RouterReply {
   rules?: MemoryRuleWithStatus[];
   deletedId?: number;
   purgedCount?: number;
+  toolTrace?: ToolCallTrace[];
 }
 
 function escapeRegExp(input: string): string {
@@ -62,7 +65,7 @@ export class OpsRouter extends EventEmitter {
    * 创建周度巡检工单并异步派发给 Worker
    */
   public dispatchWeeklyInspection(
-    triggerSource: "manual" | "cron" | "chat",
+    triggerSource: "manual" | "cron" | "chat" | "feishu_callback",
     targetWeek?: string
   ): DispatchAck {
     const db = getDb();
@@ -229,10 +232,11 @@ export class OpsRouter extends EventEmitter {
       }
 
       case "query_analytics": {
-        const answer = await this.answerAnalyticsQuestion(text);
+        const qa = await this.answerAnalyticsQuestion(text);
         return {
           intent: "query_analytics",
-          reply: answer,
+          reply: qa.reply,
+          toolTrace: qa.toolTrace,
         };
       }
 
@@ -376,7 +380,9 @@ export class OpsRouter extends EventEmitter {
   /**
    * 本地/大模型数据问答引擎：回答运营日常关于 BD 空耗排行、客户分级、单客户详情等问题
    */
-  private async answerAnalyticsQuestion(question: string): Promise<string> {
+  private async answerAnalyticsQuestion(
+    question: string
+  ): Promise<{ reply: string; toolTrace?: ToolCallTrace[] }> {
     const db = getDb();
     const usageRows = db
       .prepare("SELECT * FROM api_usage_weekly ORDER BY ak_id ASC, week_label ASC")
@@ -385,12 +391,31 @@ export class OpsRouter extends EventEmitter {
       .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
       .all() as unknown as MemoryRuleRow[];
 
-    const { weekLabel, evaluations } = evaluateCustomers(usageRows, memoryRules);
+    const thresholds = getRuleThresholds();
+    const { weekLabel, evaluations } = evaluateCustomers(
+      usageRows,
+      memoryRules,
+      undefined,
+      thresholds
+    );
 
-    const llmAnswer = await answerOpsQuestionWithLlm(question, weekLabel, evaluations);
-    if (llmAnswer) {
-      return llmAnswer;
+    const llmResult = await answerOpsQuestionWithLlm(question, weekLabel, evaluations, {
+      thresholds,
+      memoryRules,
+    });
+    if (llmResult) {
+      return { reply: llmResult.answer, toolTrace: llmResult.toolTrace };
     }
+
+    return { reply: this.answerAnalyticsOffline(question, weekLabel, evaluations, thresholds) };
+  }
+
+  private answerAnalyticsOffline(
+    question: string,
+    weekLabel: string,
+    evaluations: ReturnType<typeof evaluateCustomers>["evaluations"],
+    thresholds: ReturnType<typeof getRuleThresholds>
+  ): string {
 
     const fmt = (n: number) => n.toLocaleString("zh-CN");
 
@@ -431,13 +456,23 @@ export class OpsRouter extends EventEmitter {
     // 1.5 查询生成失败率高 / 生成未下载(Badcase) / 客户流失排查
     if (/(失败|未下载|没下载|下载率|导出|badcase|case|流失)/i.test(question)) {
       const highFail = evaluations.filter(
-        (e) => e.raw_tier === "高失败预警" || e.failure_rate >= 25
+        (e) =>
+          e.raw_tier === "高失败预警" ||
+          e.risk_tags.includes("硬失败预警") ||
+          (e.latest_tasks_submitted >= thresholds.minSubmittedForFailureRate &&
+            e.failure_rate >= thresholds.highFailureRatePct)
       );
       const lowDl = evaluations.filter(
-        (e) => e.raw_tier === "低下载预警" || (e.latest_tasks_succeeded >= 10 && e.download_rate < 25)
+        (e) =>
+          e.raw_tier === "低下载预警" ||
+          e.risk_tags.includes("低下载Badcase") ||
+          (e.latest_tasks_succeeded >= thresholds.minSucceededForDownloadRate &&
+            e.download_rate < thresholds.lowDownloadRatePct)
       );
       const lines = [`🔍 **${weekLabel} 周客户流失与 Badcase 漏斗排查**：`];
-      lines.push(`\n💥 **硬失败流失高危（失败率 ≥25%，共 ${highFail.length} 家）**：`);
+      lines.push(
+        `\n💥 **硬失败流失高危（失败率 ≥${thresholds.highFailureRatePct}%，共 ${highFail.length} 家）**：`
+      );
       if (highFail.length === 0) {
         lines.push("• 暂无高失败预警客户");
       } else {

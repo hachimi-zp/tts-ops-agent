@@ -10,4 +10,5 @@ export const config = {
   dbPath: path.resolve(process.cwd(), process.env.DB_PATH || "./data/tts_ops.db"),
   port: Number(process.env.PORT || 3789),
   feishuWebhookUrl: process.env.FEISHU_WEBHOOK_URL || "",
+  feishuVerificationToken: process.env.FEISHU_VERIFICATION_TOKEN || "",
 };

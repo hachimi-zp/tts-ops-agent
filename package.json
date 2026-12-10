@@ -1,7 +1,7 @@
 {
   "name": "tts-ops-agent",
-  "version": "0.2.0",
-  "description": "AI API 全链路漏斗监测与算力治理 Agent（高失败/未下载 Badcase 雷达 + 本地 CSV 导入 + 跨会话记忆防误杀与干预复测）",
+  "version": "0.4.0",
+  "description": "AI API 全链路漏斗监测与算力治理 Agent（可配阈值 + Tool Calling 按需查库 + 飞书双向卡片闭环 + 跨会话双记忆防误杀与复测）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",
@@ -13,6 +13,8 @@
     "test:memory": "tsx src/tests/memoryLoop.test.ts",
     "test:funnel": "tsx src/tests/funnelLoop.test.ts",
     "test:reliability": "tsx src/tests/reliability.test.ts",
+    "test:v04": "tsx src/tests/v04Upgrade.test.ts",
+    "test:all": "npm run typecheck && npm run test:memory && npm run test:funnel && npm run test:reliability && npm run test:v04",
     "daemon": "tsx src/index.ts daemon",
     "watchdog:test": "tsx src/index.ts watchdog-test",
     "typecheck": "tsc --noEmit"

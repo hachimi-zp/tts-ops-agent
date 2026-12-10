@@ -22,6 +22,7 @@
         <span class="meta-pill" id="weekPill">周次：加载中...</span>
         <span class="meta-pill meta-pill-subtle" id="enginePill">引擎：--</span>
         <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
+        <button class="btn btn-outline" id="rulesConfigBtn" type="button">🎛️ 规则阈值</button>
         <button class="btn btn-outline" id="resetSeedBtn" type="button">🔄 重置演示数据</button>
         <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
         <button class="btn btn-feishu" id="feishuPushBtn" type="button">📨 推送到飞书</button>
@@ -160,7 +161,16 @@
 
         <!-- Tab 3: BD Communication Scripts -->
         <div class="tab-pane" id="pane-scripts">
+          <div class="report-toolbar">
+            <div class="scripts-mode-group">
+              <button class="filter-pill active" id="scriptsModeCardsBtn" type="button">📋 按 BD 分组卡片</button>
+              <button class="filter-pill" id="scriptsModeLlmBtn" type="button">🤖 LLM 完整话术（Markdown）</button>
+              <span class="report-meta" id="scriptsMetaInfo">来源：--</span>
+            </div>
+            <button class="btn btn-outline btn-sm" id="copyAllScriptsBtn" type="button">📋 复制完整话术 Markdown</button>
+          </div>
           <div class="bd-scripts-grid" id="bdScriptsContainer"></div>
+          <article class="markdown-body hidden" id="bdScriptsMarkdownView"></article>
         </div>
       </section>
     </main>
@@ -269,6 +279,71 @@
     </div>
   </div>
 
+  <!-- Rule Thresholds Config Modal -->
+  <div class="modal-backdrop hidden" id="rulesModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>🎛️ 业务分级阈值配置（SQLite 持久化）</h3>
+        <button class="modal-close" id="rulesModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="form-hint" style="margin-top:0;">
+          调整任意阈值后点击保存，配置将持久化到本地 SQLite <code>rule_settings</code> 表，并立即触发全链路重新巡检。
+        </p>
+        <div class="rules-form-grid">
+          <div class="rule-field">
+            <label class="form-label" for="ruleHighBurnChars">空耗消耗下限（chars_used &gt;）</label>
+            <input type="number" id="ruleHighBurnChars" class="text-input" min="1000" step="10000" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleLowViews">空耗分发上限（video_views &lt;）</label>
+            <input type="number" id="ruleLowViews" class="text-input" min="0" step="100" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleShutdownWeeks">触发建议关停连续异常周数（&ge;）</label>
+            <input type="number" id="ruleShutdownWeeks" class="text-input" min="1" max="12" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleHighFailPct">高失败预警阈值（失败率 &ge; %）</label>
+            <input type="number" id="ruleHighFailPct" class="text-input" min="1" max="100" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleMinSubmitted">高失败最小样本（发起数 &ge;）</label>
+            <input type="number" id="ruleMinSubmitted" class="text-input" min="1" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleLowDlPct">低下载 Badcase 阈值（下载率 &lt; %）</label>
+            <input type="number" id="ruleLowDlPct" class="text-input" min="1" max="100" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleMinSucceeded">低下载最小样本（成功数 &ge;）</label>
+            <input type="number" id="ruleMinSucceeded" class="text-input" min="1" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleHealthyChars">健康高产消耗下限（&ge;）</label>
+            <input type="number" id="ruleHealthyChars" class="text-input" min="1000" step="10000" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleHealthyViews">健康高产分发下限（&ge;）</label>
+            <input type="number" id="ruleHealthyViews" class="text-input" min="1000" step="5000" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="rulePotentialMaxChars">潜力观察消耗上限（&lt;）</label>
+            <input type="number" id="rulePotentialMaxChars" class="text-input" min="1000" step="10000" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="rulePotentialViews">潜力观察分发下限（&ge;）</label>
+            <input type="number" id="rulePotentialViews" class="text-input" min="1000" step="5000" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="rulesResetBtn" type="button">恢复默认阈值</button>
+        <button class="btn btn-primary" id="rulesSaveBtn" type="button">保存并重新巡检</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Feishu Webhook Config & Preview Modal -->
   <div class="modal-backdrop hidden" id="feishuModal">
     <div class="modal-card">
@@ -290,6 +365,7 @@
 
         <div id="feishuPreviewBox" class="feishu-preview hidden">
           <div class="feishu-preview-header" id="feishuPreviewStatus"></div>
+          <div id="feishuQuickActionsBox" class="feishu-quick-actions hidden"></div>
           <pre class="feishu-json" id="feishuPreviewJson"></pre>
         </div>
       </div>

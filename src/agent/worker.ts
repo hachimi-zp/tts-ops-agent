@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getDb } from "../db/index.js";
 import { evaluateCustomers } from "../rules/healthClassifier.js";
+import { getRuleThresholds } from "../rules/ruleConfigService.js";
 import { generateInspectionReports, type GeneratedReports } from "../llm/client.js";
 import type {
   CustomerEvaluation,
@@ -16,7 +17,7 @@ import type { OpsRouter } from "./router.js";
 export type ReportGeneratorFn = (
   weekLabel: string,
   evaluations: CustomerEvaluation[],
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; thresholds?: ReturnType<typeof getRuleThresholds> }
 ) => Promise<GeneratedReports>;
 
 export interface OpsWorkerOptions {
@@ -117,16 +118,19 @@ export class OpsWorker {
           .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
           .all() as unknown as MemoryRuleRow[];
 
-        // 2. 执行健康度分级规则引擎（结合跨周记忆豁免）
+        // 2. 执行健康度分级规则引擎（加载持久化阈值 + 跨周记忆豁免）
+        const thresholds = getRuleThresholds();
         const { weekLabel, evaluations } = evaluateCustomers(
           usageRows,
           memoryRules,
-          targetWeek
+          targetWeek,
+          thresholds
         );
 
-        // 3. 调用大模型（或离线演示引擎）生成周报与按 BD 分组的沟通话术，并透传 AbortSignal
+        // 3. 调用大模型（或离线演示引擎）生成周报与按 BD 分组的沟通话术，并透传 AbortSignal 与当前阈值
         const generated = await this.reportGenerator(weekLabel, evaluations, {
           signal: controller.signal,
+          thresholds,
         });
 
         const summaryCounts: Record<EffectiveTier, number> = {

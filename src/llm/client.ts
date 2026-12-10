@@ -1,6 +1,18 @@
 import OpenAI from "openai";
 import { config } from "../config.js";
-import type { CustomerEvaluation, EffectiveTier } from "../types.js";
+import {
+  buildLeanInspectionPromptPayload,
+  executeOpsTool,
+  OPS_AGENT_TOOLS,
+  type ToolCallTrace,
+} from "../agent/tools.js";
+import { DEFAULT_RULE_THRESHOLDS } from "../rules/ruleConfigService.js";
+import type {
+  CustomerEvaluation,
+  EffectiveTier,
+  MemoryRuleRow,
+  RuleThresholds,
+} from "../types.js";
 
 export interface GeneratedReports {
   llmMode: "live" | "mock";
@@ -111,66 +123,111 @@ ${JSON.stringify(knownCustomers)}
   }
 }
 
+export type ChatCompletionCreator = (
+  params: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  options?: { signal?: AbortSignal }
+) => Promise<OpenAI.Chat.Completions.ChatCompletion>;
+
+export interface ToolAgentAnswerResult {
+  answer: string;
+  toolTrace: ToolCallTrace[];
+}
+
 /**
- * 基于当前巡检数据，调用大模型回答运营人员的数据问答；
- * 未配置 API_KEY 或在线调用异常时返回 null，由 Router 本地统计引擎回答。
+ * 基于 OpenAI Tool Calling（按需查库 ReAct 循环，最多 4 轮）回答运营数据问答，
+ * 避免将全量客户 JSON 直接灌入 Prompt；未配置 API_KEY 或在线异常时返回 null 交由本地统计引擎回答。
  */
 export async function answerOpsQuestionWithLlm(
   question: string,
   weekLabel: string,
-  evaluations: CustomerEvaluation[]
-): Promise<string | null> {
-  if (!hasValidApiKey()) {
+  evaluations: CustomerEvaluation[],
+  options?: {
+    thresholds?: RuleThresholds;
+    memoryRules?: MemoryRuleRow[];
+    maxToolRounds?: number;
+    chatCreator?: ChatCompletionCreator;
+  }
+): Promise<ToolAgentAnswerResult | null> {
+  if (!options?.chatCreator && !hasValidApiKey()) {
     return null;
   }
 
-  try {
-    const client = createOpenAiClient(20_000);
-    const resp = await client.chat.completions.create({
-      model: config.model,
-      temperature: 0.2,
-      messages: [
-        {
-          role: "system",
-          content:
-            "你是 AI API 全链路漏斗监测与算力成本治理助手。请严格根据提供的 JSON 业务数据（包含生成请求数、失败率、成功数、下载率、环比变化、并发风险标签、算力消耗与分发播放量），简洁、专业、数据准确地回答运营人员关于算力空耗、生成失败、生成未下载 Badcase 与流失预警的问题，不编造任何不存在的数据。",
-        },
-        {
-          role: "user",
-          content: `当前周次：${weekLabel}\n业务数据：\n${JSON.stringify(
-            evaluations.map((e) => ({
-              ak_id: e.ak_id,
-              customer_name: e.customer_name,
-              bd_name: e.bd_name,
-              chars_used: e.latest_chars_used,
-              video_views: e.latest_video_views,
-              tasks_submitted: e.latest_tasks_submitted,
-              tasks_failed: e.latest_tasks_failed,
-              tasks_succeeded: e.latest_tasks_succeeded,
-              tasks_downloaded: e.latest_tasks_downloaded,
-              failure_rate_pct: e.failure_rate,
-              download_rate_pct: e.download_rate,
-              failure_rate_delta_pct: e.failure_rate_delta,
-              download_rate_delta_pct: e.download_rate_delta,
-              churn_risk_signal: e.churn_risk_signal,
-              risk_tags: e.risk_tags,
-              secondary_risk_notes: e.secondary_risk_notes,
-              consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
-              raw_tier: e.raw_tier,
-              effective_tier: e.effective_tier,
-              memory_rules: e.active_memory_rules.map(
-                (r) => `${r.rule_type}(至${r.valid_until}): ${r.reason}`
-              ),
-            }))
-          )}\n\n运营提问：${question}`,
-        },
-      ],
-    });
+  const thresholds = options?.thresholds ?? DEFAULT_RULE_THRESHOLDS;
+  const memoryRules = options?.memoryRules ?? [];
+  const maxRounds = options?.maxToolRounds ?? 4;
+  const toolTrace: ToolCallTrace[] = [];
 
-    return resp.choices[0]?.message?.content?.trim() || null;
+  try {
+    const createCompletion: ChatCompletionCreator =
+      options?.chatCreator ??
+      ((params, reqOpts) => createOpenAiClient(20_000).chat.completions.create(params, reqOpts));
+
+    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+      {
+        role: "system",
+        content:
+          `你是 AI API 全链路漏斗监测与算力成本治理 Agent（当前业务周次：${weekLabel}，在册客户共 ${evaluations.length} 家）。\n` +
+          "请优先调用工具按需查询精确数据（不要臆测或编造任何未从工具返回的客户名与数字），基于工具返回的真实统计结果给出简洁、专业、可执行的中文回答。",
+      },
+      {
+        role: "user",
+        content: question,
+      },
+    ];
+
+    for (let round = 0; round < maxRounds; round++) {
+      const resp = await createCompletion({
+        model: config.model,
+        temperature: 0.2,
+        tools: OPS_AGENT_TOOLS,
+        tool_choice: round === maxRounds - 1 ? "none" : "auto",
+        messages,
+      });
+
+      const assistantMsg = resp.choices[0]?.message;
+      if (!assistantMsg) return null;
+
+      const toolCalls = assistantMsg.tool_calls;
+      if (!toolCalls || toolCalls.length === 0) {
+        const finalText = assistantMsg.content?.trim();
+        return finalText ? { answer: finalText, toolTrace } : null;
+      }
+
+      messages.push({
+        role: "assistant",
+        content: assistantMsg.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls) {
+        if (tc.type !== "function") continue;
+        let parsedArgs: Record<string, unknown> = {};
+        try {
+          parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+
+        toolTrace.push({ name: tc.function.name, args: parsedArgs });
+        const toolResult = executeOpsTool(tc.function.name, parsedArgs, {
+          weekLabel,
+          evaluations,
+          thresholds,
+          memoryRules,
+        });
+
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolResult),
+        });
+      }
+    }
+
+    return null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`⚠️  [LLM] 数据问答调用失败，已自动降级本地统计引擎：${msg}`);
+    console.warn(`⚠️  [LLM] Tool Calling 数据问答调用失败，已自动降级本地统计引擎：${msg}`);
     return null;
   }
 }
@@ -193,7 +250,7 @@ function fmtWan(n: number): string {
 export async function generateInspectionReports(
   weekLabel: string,
   evaluations: CustomerEvaluation[],
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; thresholds?: RuleThresholds }
 ): Promise<GeneratedReports> {
   if (!hasValidApiKey()) {
     console.log(
@@ -208,38 +265,9 @@ export async function generateInspectionReports(
   }
 
   const client = createOpenAiClient(30_000);
-
-  const payloadForLlm = {
-    weekLabel,
-    totalCustomers: evaluations.length,
-    customers: evaluations.map((e) => ({
-      ak_id: e.ak_id,
-      customer_name: e.customer_name,
-      bd_name: e.bd_name,
-      latest_chars_used: e.latest_chars_used,
-      latest_video_views: e.latest_video_views,
-      latest_tasks_submitted: e.latest_tasks_submitted,
-      latest_tasks_failed: e.latest_tasks_failed,
-      latest_tasks_succeeded: e.latest_tasks_succeeded,
-      latest_tasks_downloaded: e.latest_tasks_downloaded,
-      failure_rate_pct: e.failure_rate,
-      download_rate_pct: e.download_rate,
-      failure_rate_delta_pct: e.failure_rate_delta,
-      download_rate_delta_pct: e.download_rate_delta,
-      churn_risk_signal: e.churn_risk_signal,
-      risk_tags: e.risk_tags,
-      secondary_risk_notes: e.secondary_risk_notes,
-      consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
-      raw_tier: e.raw_tier,
-      effective_tier: e.effective_tier,
-      memory_rules: e.active_memory_rules.map((r) => ({
-        rule_type: r.rule_type,
-        reason: r.reason,
-        valid_until: r.valid_until,
-      })),
-      recommended_action: e.recommended_action,
-    })),
-  };
+  const thresholds = options?.thresholds ?? DEFAULT_RULE_THRESHOLDS;
+  // 使用精简上下文载荷（完整大盘聚合 + 异常/观察客户明细 + 标杆 Top 10），避免全量灌入撑爆 Token
+  const payloadForLlm = buildLeanInspectionPromptPayload(weekLabel, evaluations, thresholds);
 
   console.log(`🤖 [LLM] 正在调用大模型 (${config.model}) 生成周度报告与 BD 沟通话术...`);
 

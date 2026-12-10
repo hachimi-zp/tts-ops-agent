@@ -1,6 +1,7 @@
 const state = {
   dashboard: null,
   activeTierFilter: "ALL",
+  scriptsViewMode: "auto", // "auto" | "cards" | "llm"
   pollingTimer: null,
 };
 
@@ -219,10 +220,21 @@ function renderCustomerTable() {
     return;
   }
 
+  const rules = state.dashboard?.ruleThresholds || {
+    minSubmittedForFailureRate: 10,
+    highFailureRatePct: 25,
+    minSucceededForDownloadRate: 10,
+    lowDownloadRatePct: 25,
+  };
+
   tbody.innerHTML = list
     .map((c) => {
-      const failBad = c.latest_tasks_submitted >= 10 && c.failure_rate >= 25;
-      const dlBad = c.latest_tasks_succeeded >= 10 && c.download_rate < 25;
+      const failBad =
+        c.latest_tasks_submitted >= rules.minSubmittedForFailureRate &&
+        c.failure_rate >= rules.highFailureRatePct;
+      const dlBad =
+        c.latest_tasks_succeeded >= rules.minSucceededForDownloadRate &&
+        c.download_rate < rules.lowDownloadRatePct;
       const secondaryNotes = Array.isArray(c.secondary_risk_notes) ? c.secondary_risk_notes : [];
       const secondaryPill =
         secondaryNotes.length > 0
@@ -277,7 +289,45 @@ function renderWeeklyReport() {
 
 function renderBdScripts() {
   const container = document.getElementById("bdScriptsContainer");
+  const mdView = document.getElementById("bdScriptsMarkdownView");
+  const metaEl = document.getElementById("scriptsMetaInfo");
+  const cardsBtn = document.getElementById("scriptsModeCardsBtn");
+  const llmBtn = document.getElementById("scriptsModeLlmBtn");
+
   const cards = state.dashboard?.bdScriptCards || [];
+  const latest = state.dashboard?.latestInspection || null;
+  const hasLiveLlmScripts = Boolean(latest && latest.llmMode === "live" && latest.bdScriptsMarkdown);
+
+  const effectiveMode =
+    state.scriptsViewMode === "auto"
+      ? hasLiveLlmScripts
+        ? "llm"
+        : "cards"
+      : state.scriptsViewMode;
+
+  cardsBtn.classList.toggle("active", effectiveMode === "cards");
+  llmBtn.classList.toggle("active", effectiveMode === "llm");
+
+  if (latest) {
+    metaEl.textContent =
+      latest.llmMode === "live"
+        ? `来源：🤖 LLM 在线生成 (${latest.model})`
+        : `来源：离线模板引擎 (${latest.model})`;
+  } else {
+    metaEl.textContent = "来源：尚未生成巡检话术";
+  }
+
+  if (effectiveMode === "llm") {
+    container.classList.add("hidden");
+    mdView.classList.remove("hidden");
+    mdView.innerHTML = latest?.bdScriptsMarkdown
+      ? renderSimpleMarkdown(latest.bdScriptsMarkdown)
+      : '<div class="empty-state">暂无 LLM 生成话术，请先点击【立即执行周度巡检】。</div>';
+    return;
+  }
+
+  mdView.classList.add("hidden");
+  container.classList.remove("hidden");
 
   if (cards.length === 0) {
     container.innerHTML = '<div class="empty-state">🎉 本周暂无漏斗或算力异常客户，无需 BD 沟通。</div>';
@@ -493,7 +543,11 @@ async function sendChatMessage(message) {
       throw new Error(data.error || "对话请求失败");
     }
 
-    appendChatMessage("agent", data.reply);
+    const toolTraceLine =
+      Array.isArray(data.toolTrace) && data.toolTrace.length > 0
+        ? `\n\n🔧 *Agent 按需调用工具：${data.toolTrace.map((t) => `\`${t.name}\``).join(" → ")}*`
+        : "";
+    appendChatMessage("agent", `${data.reply}${toolTraceLine}`);
 
     if (data.intent === "add_memory" || data.intent === "delete_memory" || data.intent === "purge_expired_memory") {
       showToast("业务记忆库已更新，正在刷新客户分级...", "success");
@@ -653,6 +707,89 @@ async function copyTextToClipboard(text, successMsg) {
   }
 }
 
+// --- Rule Thresholds Modal ---
+function openRulesModal() {
+  const r = state.dashboard?.ruleThresholds;
+  if (r) {
+    document.getElementById("ruleHighBurnChars").value = r.highBurnCharsThreshold;
+    document.getElementById("ruleLowViews").value = r.lowViewThreshold;
+    document.getElementById("ruleShutdownWeeks").value = r.shutdownConsecutiveWeeks;
+    document.getElementById("ruleHighFailPct").value = r.highFailureRatePct;
+    document.getElementById("ruleMinSubmitted").value = r.minSubmittedForFailureRate;
+    document.getElementById("ruleLowDlPct").value = r.lowDownloadRatePct;
+    document.getElementById("ruleMinSucceeded").value = r.minSucceededForDownloadRate;
+    document.getElementById("ruleHealthyChars").value = r.healthyCharsThreshold;
+    document.getElementById("ruleHealthyViews").value = r.healthyViewsThreshold;
+    document.getElementById("rulePotentialMaxChars").value = r.potentialMaxCharsThreshold;
+    document.getElementById("rulePotentialViews").value = r.potentialViewsThreshold;
+  }
+  document.getElementById("rulesModal").classList.remove("hidden");
+}
+
+function closeRulesModal() {
+  document.getElementById("rulesModal").classList.add("hidden");
+}
+
+async function saveRuleThresholds() {
+  const payload = {
+    highBurnCharsThreshold: Number(document.getElementById("ruleHighBurnChars").value),
+    lowViewThreshold: Number(document.getElementById("ruleLowViews").value),
+    shutdownConsecutiveWeeks: Number(document.getElementById("ruleShutdownWeeks").value),
+    highFailureRatePct: Number(document.getElementById("ruleHighFailPct").value),
+    minSubmittedForFailureRate: Number(document.getElementById("ruleMinSubmitted").value),
+    lowDownloadRatePct: Number(document.getElementById("ruleLowDlPct").value),
+    minSucceededForDownloadRate: Number(document.getElementById("ruleMinSucceeded").value),
+    healthyCharsThreshold: Number(document.getElementById("ruleHealthyChars").value),
+    healthyViewsThreshold: Number(document.getElementById("ruleHealthyViews").value),
+    potentialMaxCharsThreshold: Number(document.getElementById("rulePotentialMaxChars").value),
+    potentialViewsThreshold: Number(document.getElementById("rulePotentialViews").value),
+  };
+
+  const btn = document.getElementById("rulesSaveBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "保存阈值失败");
+    closeRulesModal();
+    appendChatMessage("agent", `🎛️ ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "规则阈值已更新并完成重新巡检！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function resetRulesToDefault() {
+  const btn = document.getElementById("rulesResetBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/rules/reset", { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "重置阈值失败");
+    closeRulesModal();
+    appendChatMessage("agent", `🎛️ ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "已恢复默认阈值并完成重新巡检！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // --- Feishu Modal ---
 function openFeishuModal(autoPush = false) {
   const modal = document.getElementById("feishuModal");
@@ -696,14 +833,83 @@ async function executeFeishuPush() {
     statusEl.textContent = data.dryRun
       ? `👀 预览模式：${data.message}`
       : `✅ 推送成功：${data.message}`;
+    renderFeishuQuickActionSimulator(data.cardPayload);
     jsonEl.textContent = JSON.stringify(data.cardPayload, null, 2);
     showToast(data.dryRun ? "已生成飞书告警卡片预览" : "已成功推送至飞书群！", "success");
   } catch (err) {
     previewBox.classList.remove("hidden");
     statusEl.textContent = `❌ ${err.message}`;
+    document.getElementById("feishuQuickActionsBox").classList.add("hidden");
     jsonEl.textContent = "";
     showToast(err.message, "error");
   }
+}
+
+function renderFeishuQuickActionSimulator(cardPayload) {
+  const box = document.getElementById("feishuQuickActionsBox");
+  const elements = cardPayload?.card?.elements || [];
+  const actionBlock = elements.find((el) => el.tag === "action" && Array.isArray(el.actions));
+  const actions = actionBlock?.actions || [];
+
+  if (actions.length === 0) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+
+  box.classList.remove("hidden");
+  box.innerHTML = `
+    <div class="feishu-sim-title">⚡ 本地模拟飞书卡片按钮回调（POST /api/feishu/callback）：</div>
+    <div class="feishu-sim-btns">
+      ${actions
+        .map(
+          (a, i) =>
+            `<button type="button" class="btn btn-outline btn-sm feishu-sim-btn" data-idx="${i}">${escapeHtml(
+              a.text?.content || "触发回调"
+            )}</button>`
+        )
+        .join("")}
+    </div>
+  `;
+
+  box.querySelectorAll(".feishu-sim-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.dataset.idx);
+      const action = actions[idx];
+      if (!action?.value) return;
+      btn.disabled = true;
+      try {
+        const resp = await fetch("/api/feishu/callback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            schema: "2.0",
+            header: { event_type: "card.action.trigger" },
+            event: {
+              operator: { open_id: "ou_web_console_simulator" },
+              action: { value: action.value },
+            },
+          }),
+        });
+        const resData = await resp.json();
+        if (!resp.ok || !resData.ok) {
+          throw new Error(resData.error || "飞书回调处理失败");
+        }
+        closeFeishuModal();
+        const toastMsg = resData.toast?.content || "飞书回调已写入记忆库";
+        appendChatMessage("agent", `📨 [飞书卡片双向回调] ${toastMsg}`);
+        if (resData.ack?.taskId) {
+          await pollUntilTaskComplete(resData.ack.taskId, toastMsg);
+        } else {
+          await fetchDashboard();
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 }
 
 // --- Init & Event Wiring ---
@@ -754,6 +960,33 @@ function initEvents() {
       return;
     }
     void copyTextToClipboard(md, "已复制完整周度报告 Markdown！");
+  });
+
+  // BD Scripts View Switcher & Copy All Markdown
+  document.getElementById("scriptsModeCardsBtn").addEventListener("click", () => {
+    state.scriptsViewMode = "cards";
+    renderBdScripts();
+  });
+  document.getElementById("scriptsModeLlmBtn").addEventListener("click", () => {
+    state.scriptsViewMode = "llm";
+    renderBdScripts();
+  });
+  document.getElementById("copyAllScriptsBtn").addEventListener("click", () => {
+    const md = state.dashboard?.latestInspection?.bdScriptsMarkdown || "";
+    if (!md) {
+      showToast("暂无可复制的完整话术内容", "error");
+      return;
+    }
+    void copyTextToClipboard(md, "已复制完整排查/挽留话术 Markdown！");
+  });
+
+  // Rules Modal Controls
+  document.getElementById("rulesConfigBtn").addEventListener("click", openRulesModal);
+  document.getElementById("rulesModalClose").addEventListener("click", closeRulesModal);
+  document.getElementById("rulesSaveBtn").addEventListener("click", () => void saveRuleThresholds());
+  document.getElementById("rulesResetBtn").addEventListener("click", () => void resetRulesToDefault());
+  document.getElementById("rulesModal").addEventListener("click", (e) => {
+    if (e.target.id === "rulesModal") closeRulesModal();
   });
 
   // Bottom Status Controls

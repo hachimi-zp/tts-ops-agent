@@ -1,4 +1,7 @@
-import type { InspectionResult } from "../types.js";
+import type { OpsRouter } from "../agent/router.js";
+import { addWeeksToLabel } from "../agent/memoryService.js";
+import { config } from "../config.js";
+import type { InspectionResult, MemoryRuleRow } from "../types.js";
 
 export interface FeishuPushOutcome {
   sent: boolean;
@@ -6,6 +9,22 @@ export interface FeishuPushOutcome {
   statusCode?: number;
   message: string;
   cardPayload: Record<string, unknown>;
+}
+
+export interface FeishuQuickActionPayload {
+  action_type: "grant_grace" | "start_intervention";
+  ak_id: string;
+  customer_name: string;
+  weeks: number;
+  reason: string;
+  label?: string;
+}
+
+export interface FeishuCallbackResponse {
+  statusCode: number;
+  body: Record<string, unknown>;
+  savedRule?: MemoryRuleRow;
+  taskId?: string;
 }
 
 function fmtNum(n: number): string {
@@ -84,6 +103,134 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
           .join("\n")
       : "无";
 
+  const quickActions: Array<{
+    tag: "button";
+    text: { tag: "plain_text"; content: string };
+    type: "default" | "primary";
+    value: FeishuQuickActionPayload;
+  }> = [];
+
+  for (const c of [...shutdownList, ...warningList].slice(0, 2)) {
+    quickActions.push({
+      tag: "button",
+      text: { tag: "plain_text", content: `🟣 暂缓关停：${c.customer_name} (+2周宽限)` },
+      type: "default",
+      value: {
+        action_type: "grant_grace",
+        ak_id: c.ak_id,
+        customer_name: c.customer_name,
+        weeks: 2,
+        reason: `飞书告警卡片一键报备宽限（对接 BD: ${c.bd_name}），暂缓关停观察 2 周`,
+      },
+    });
+  }
+  for (const c of [...highFailList, ...lowDlList].slice(0, 2)) {
+    quickActions.push({
+      tag: "button",
+      text: { tag: "plain_text", content: `🩺 标记已排查：${c.customer_name} (复测2周)` },
+      type: "primary",
+      value: {
+        action_type: "start_intervention",
+        ak_id: c.ak_id,
+        customer_name: c.customer_name,
+        weeks: 2,
+        reason: `飞书告警卡片一键标记已介入排查/挽留（${c.effective_tier}），观察 2 周复测`,
+      },
+    });
+  }
+
+  const cardElements: Array<Record<string, unknown>> = [
+    {
+      tag: "div",
+      fields: [
+        {
+          is_short: true,
+          text: {
+            tag: "lark_md",
+            content: `**本周总消耗 / 分发**\n${fmtWan(result.totalCharsUsed)} / ${fmtWan(result.totalVideoViews)}`,
+          },
+        },
+        {
+          is_short: true,
+          text: {
+            tag: "lark_md",
+            content: `**全局失败率 / 下载率**\n${result.overallFailureRate}% / ${result.overallDownloadRate}%`,
+          },
+        },
+        {
+          is_short: true,
+          text: {
+            tag: "lark_md",
+            content: `**高失败 / 低下载Badcase**\n💥 ${highFailList.length} 家 / 🔍 ${lowDlList.length} 家`,
+          },
+        },
+        {
+          is_short: true,
+          text: {
+            tag: "lark_md",
+            content: `**建议关停 / 高危空耗**\n🔴 ${shutdownList.length} 家 (${fmtWan(wastedChars)})`,
+          },
+        },
+      ],
+    },
+    { tag: "hr" },
+    {
+      tag: "div",
+      text: {
+        tag: "lark_md",
+        content: `**💥 生成高失败 & 🔍 生成未下载（流失与 Badcase 排查）**\n${funnelRiskText}`,
+      },
+    },
+    {
+      tag: "div",
+      text: {
+        tag: "lark_md",
+        content: `**🔴 建议关停名单（P0 立即处理）**\n${shutdownText}`,
+      },
+    },
+    {
+      tag: "div",
+      text: {
+        tag: "lark_md",
+        content: `**🟠 空耗预警名单（P1 48h 排查）**\n${warningText}`,
+      },
+    },
+    {
+      tag: "div",
+      text: {
+        tag: "lark_md",
+        content: `**🟣 宽限 / 干预复测观察（跨周记忆生效）**\n${graceText}`,
+      },
+    },
+  ];
+
+  if (quickActions.length > 0) {
+    cardElements.push(
+      { tag: "hr" },
+      {
+        tag: "div",
+        text: {
+          tag: "lark_md",
+          content: "**⚡ 双向快捷治理动作（点击后自动写入记忆库并重算周报）**",
+        },
+      },
+      {
+        tag: "action",
+        actions: quickActions,
+      }
+    );
+  }
+
+  cardElements.push({
+    tag: "note",
+    elements: [
+      {
+        tag: "plain_text",
+        content: `工单号：${result.taskId} | 生成时间：${result.generatedAt}`,
+      },
+    ],
+  });
+
   return {
     msg_type: "interactive",
     card: {
@@ -95,79 +242,155 @@ export function buildFeishuAlertCard(result: InspectionResult): Record<string, u
         },
         template: shutdownList.length > 0 || highFailList.length > 0 ? "red" : "orange",
       },
-      elements: [
-        {
-          tag: "div",
-          fields: [
-            {
-              is_short: true,
-              text: {
-                tag: "lark_md",
-                content: `**本周总消耗 / 分发**\n${fmtWan(result.totalCharsUsed)} / ${fmtWan(result.totalVideoViews)}`,
-              },
-            },
-            {
-              is_short: true,
-              text: {
-                tag: "lark_md",
-                content: `**全局失败率 / 下载率**\n${result.overallFailureRate}% / ${result.overallDownloadRate}%`,
-              },
-            },
-            {
-              is_short: true,
-              text: {
-                tag: "lark_md",
-                content: `**高失败 / 低下载Badcase**\n💥 ${highFailList.length} 家 / 🔍 ${lowDlList.length} 家`,
-              },
-            },
-            {
-              is_short: true,
-              text: {
-                tag: "lark_md",
-                content: `**建议关停 / 高危空耗**\n🔴 ${shutdownList.length} 家 (${fmtWan(wastedChars)})`,
-              },
-            },
-          ],
-        },
-        { tag: "hr" },
-        {
-          tag: "div",
-          text: {
-            tag: "lark_md",
-            content: `**💥 生成高失败 & 🔍 生成未下载（流失与 Badcase 排查）**\n${funnelRiskText}`,
+      elements: cardElements,
+    },
+  };
+}
+
+/**
+ * 处理飞书卡片交互回调（兼容飞书 Challenge URL 校验、Card Action v1.0 与 Schema v2.0 `card.action.trigger`）
+ * 点击卡片快捷按钮后，直接将宽限期/干预复测记忆持久化至 SQLite `memory_rules` 并异步触发重新巡检。
+ */
+export function handleFeishuCardCallback(
+  payload: Record<string, unknown>,
+  router: OpsRouter,
+  verificationToken = config.feishuVerificationToken
+): FeishuCallbackResponse {
+  const expectedToken = verificationToken.trim();
+  const headerObj =
+    payload.header && typeof payload.header === "object"
+      ? (payload.header as Record<string, unknown>)
+      : null;
+  const incomingToken = String(payload.token ?? headerObj?.token ?? "").trim();
+
+  if (expectedToken && incomingToken !== expectedToken) {
+    return {
+      statusCode: 401,
+      body: { ok: false, error: "飞书回调 Verification Token 校验失败" },
+    };
+  }
+
+  // 1. 飞书开放平台 URL Verification 握手
+  if (payload.type === "url_verification" && typeof payload.challenge === "string") {
+    return {
+      statusCode: 200,
+      body: { challenge: payload.challenge },
+    };
+  }
+
+  // 2. 兼容 Schema 2.0 (event.action.value) 与 1.0 (action.value)
+  const eventObj =
+    payload.event && typeof payload.event === "object"
+      ? (payload.event as Record<string, unknown>)
+      : null;
+  const actionObj =
+    (eventObj?.action && typeof eventObj.action === "object"
+      ? (eventObj.action as Record<string, unknown>)
+      : null) ||
+    (payload.action && typeof payload.action === "object"
+      ? (payload.action as Record<string, unknown>)
+      : null);
+
+  const rawValue = actionObj?.value;
+  let valueObj: Partial<FeishuQuickActionPayload> | null = null;
+  if (rawValue && typeof rawValue === "object") {
+    valueObj = rawValue as Partial<FeishuQuickActionPayload>;
+  } else if (typeof rawValue === "string") {
+    try {
+      valueObj = JSON.parse(rawValue) as Partial<FeishuQuickActionPayload>;
+    } catch {
+      valueObj = null;
+    }
+  }
+
+  if (!valueObj || !valueObj.action_type || !valueObj.ak_id) {
+    return {
+      statusCode: 400,
+      body: {
+        ok: false,
+        error: "无效的飞书卡片回调载荷：缺少 action.value.action_type 或 ak_id",
+      },
+    };
+  }
+
+  const knownCustomers = router.memory.listKnownCustomers();
+  const matched = knownCustomers.find(
+    (c) => c.ak_id.toLowerCase() === String(valueObj!.ak_id).toLowerCase()
+  );
+  const resolvedAk = matched?.ak_id || String(valueObj.ak_id).trim();
+  const resolvedName = matched?.customer_name || String(valueObj.customer_name || resolvedAk).trim();
+
+  const weeksRaw = Number(valueObj.weeks);
+  const weeks = Number.isFinite(weeksRaw) && weeksRaw >= 1 && weeksRaw <= 12 ? Math.round(weeksRaw) : 2;
+  const currentWeek = router.memory.getLatestWeek();
+  const validUntil = addWeeksToLabel(currentWeek, weeks);
+
+  const ruleType =
+    valueObj.action_type === "start_intervention" ? "intervention_watch" : "grace_period";
+
+  const operatorObj =
+    eventObj?.operator && typeof eventObj.operator === "object"
+      ? (eventObj.operator as Record<string, unknown>)
+      : null;
+  const operatorId = String(
+    operatorObj?.open_id || payload.open_id || payload.operator_name || "feishu_card_user"
+  );
+
+  const defaultReason =
+    ruleType === "intervention_watch"
+      ? `通过飞书卡片回调标记已介入排查/挽留，观察 ${weeks} 周`
+      : `通过飞书卡片回调申请 ${weeks} 周宽限期，暂缓关停`;
+  const reason = String(valueObj.reason || defaultReason).trim();
+
+  const savedRule = router.memory.addRule({
+    ak_id: resolvedAk,
+    customer_name: resolvedName,
+    rule_type: ruleType,
+    reason,
+    valid_until: validUntil,
+    created_by: `feishu:${operatorId}`,
+  });
+
+  const ack = router.dispatchWeeklyInspection("feishu_callback");
+  const actionLabel = ruleType === "intervention_watch" ? "干预复测观察" : "宽限期防误杀";
+  const toastContent = `已为「${resolvedName}」写入${actionLabel}记忆（至 ${validUntil}），工单 ${ack.taskId} 正在重算`;
+
+  return {
+    statusCode: 200,
+    savedRule,
+    taskId: ack.taskId,
+    body: {
+      ok: true,
+      savedRule,
+      ack,
+      toast: {
+        type: "success",
+        content: toastContent,
+      },
+      card: {
+        config: { wide_screen_mode: true },
+        header: {
+          title: {
+            tag: "plain_text",
+            content: `✅ 飞书双向闭环已生效：${resolvedName}（${actionLabel}）`,
           },
+          template: "green",
         },
-        {
-          tag: "div",
-          text: {
-            tag: "lark_md",
-            content: `**🔴 建议关停名单（P0 立即处理）**\n${shutdownText}`,
-          },
-        },
-        {
-          tag: "div",
-          text: {
-            tag: "lark_md",
-            content: `**🟠 空耗预警名单（P1 48h 排查）**\n${warningText}`,
-          },
-        },
-        {
-          tag: "div",
-          text: {
-            tag: "lark_md",
-            content: `**🟣 宽限 / 干预复测观察（跨周记忆生效）**\n${graceText}`,
-          },
-        },
-        {
-          tag: "note",
-          elements: [
-            {
-              tag: "plain_text",
-              content: `工单号：${result.taskId} | 生成时间：${result.generatedAt}`,
+        elements: [
+          {
+            tag: "div",
+            text: {
+              tag: "lark_md",
+              content: [
+                `- **客户**：${resolvedName}（\`${resolvedAk}\`）`,
+                `- **写入记忆**：#${savedRule.id} · ${actionLabel}（有效期至 **${validUntil}**）`,
+                `- **业务备注**：${reason}`,
+                `- **触发重算工单**：\`${ack.taskId}\`（操作人：\`${operatorId}\`）`,
+              ].join("\n"),
             },
-          ],
-        },
-      ],
+          },
+        ],
+      },
     },
   };
 }
