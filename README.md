@@ -36,33 +36,44 @@
 flowchart TB
     User["运营人员（Web 控制台 / 本地 CSV / CLI 对话）"] --> Router
     Cron["定时调度器（node-cron: 每周一 09:00）"] --> Router
+    FeishuCB["飞书交互卡片双向回调\n(POST /api/feishu/callback)"] -->|"写入宽限/干预记忆 + 触发重算"| Router
 
-    subgraph Core["Agent 核心解耦架构"]
-        Router["Router（轻量路由 & 自然语言理解层）\n• 漏斗与 Badcase 问答（高失败 / 未下载 / BD 空耗排行）\n• 自然语言提取「宽限期」或「干预复测」写入 memory_rules\n• 毫秒级生成 pending 工单，绝不阻塞交互"]
-        Worker["Worker（异步巡检执行器）\n• 原子领取 pending -> running -> completed\n• 全链路 5 步漏斗分级 + 周环比对比 + 跨周记忆匹配\n• 调用 OpenAI 兼容 LLM 生成周报与排查/挽留话术"]
-        Watchdog["Watchdog（看门狗）\n• 定期巡查 running 超时 >60s 任务\n• 自动标记 failed 熔断并记录 logs/watchdog.log"]
+    subgraph Core["Agent 核心解耦架构 (v0.4)"]
+        Router["Router（轻量路由 & Tool Calling 对话层）\n• OpenAI Function Calling 按需调用 6 大只读查库工具\n• 自然语言提取「宽限期」或「干预复测」写入 memory_rules\n• 毫秒级生成 pending 工单，绝不阻塞交互"]
+        Worker["Worker（异步巡检执行器）\n• 原子领单 + 乐观锁回写 (AND status='running') + AbortController 超时中断\n• 动态阈值 5 步漏斗多风险标签分级 + ISO 连续周/周环比 + 双记忆并存\n• 精简聚合上下文调用 OpenAI LLM 生成周报与话术（故障自动降级离线引擎）"]
+        Watchdog["Watchdog（看门狗）\n• 定期巡查 running 超时 >60s 任务\n• 自动标记 failed 熔断并记录 logs/watchdog.log（防迟到 Worker 覆写）"]
     end
 
     subgraph Storage["SQLite 本地持久化层（data/tts_ops.db, WAL 模式）"]
         T1["api_usage_weekly（算力消耗 + 发起/失败/成功/下载全链路漏斗）"]
         T2["tasks（异步巡检任务状态机）"]
         T3["memory_rules（grace_period 宽限防误杀 + intervention_watch 干预复测）"]
+        T4["rule_settings（持久化动态业务分级阈值）"]
     end
 
-    Csv["本地脱敏 CSV 导入器\n（支持中英文表头自动映射与漏斗补齐）"] --> T1
-    Router -->|"写入工单 / 业务记忆"| Storage
+    Csv["本地脱敏 CSV 导入器\n（中英文表头映射、漏斗一致性校验与截断告警）"] --> T1
+    Router -->|"写入工单 / 业务记忆 / 规则配置"| Storage
     Storage -->|"轮询 + 事件消费"| Worker
     Watchdog -.->|"超时巡检熔断"| T2
-    Worker --> Output["产物输出\n• 本地 Web 控制台（漏斗看板 / 全链路周报 / 排查挽留话术）\n• 飞书自定义机器人交互式告警卡片"]
+    Worker --> Output["产物输出\n• 本地 Web 控制台（漏斗看板 / 可配阈值 / LLM 话术双视图 / 飞书回调模拟器）\n• 飞书交互式告警卡片（含一键宽限/标记排查快捷按钮）"]
+    Output -.->|"群内点击快捷按钮"| FeishuCB
 ```
 
 ### 核心工程与运营设计亮点
-- **全链路 5 步漏斗监测（v0.2 新增）**：在算力空耗监控基础上，新增 `tasks_submitted -> tasks_failed / tasks_succeeded -> tasks_downloaded` 漏斗追踪与周环比 (`failure_rate_delta` / `download_rate_delta`) 计算，自动揪出「生成失败」与「生成了没下载（疑似 Badcase）」两类高危流失客户。
-- **双模式跨会话记忆（防误杀 + 干预复测）**：
-  - `grace_period`（宽限防误杀）：BD 报备延后上线时，暂缓关停并移入【宽限期观察】；
-  - `intervention_watch`（干预复测观察）：运营录入 *“已对某客户排查 Badcase 并发送新版教程，观察 2 周”* 后，自动转入【干预复测观察】，次周导入新数据后自动对比周环比，指标回升即标记 **「✅ 挽留复测已恢复平稳」**。
-- **本地零泄露 CSV 导入**：支持在 Web 控制台拖拽/粘贴或用 CLI 导入脱敏 CSV（自动兼容 `客户ID/客户名/周次/发起生成数/失败数/成功数/下载数` 等中英文别名），数据 100% 落在本地 SQLite，不上传任何第三方服务。
-- **零编译依赖 + 在线/离线双引擎**：基于 Node.js `>= 22.13` 原生 `node:sqlite`（WAL 模式）+ TypeScript；配置 `.env` 后调用任意 OpenAI 兼容大模型，未配置密钥时自动降级本地离线引擎，零门槛体验全流程。
+- **全链路 5 步漏斗 + 多风险标签 & ISO-8601 严谨周期（v0.3 增强）**：
+  - 并行计算 `算力空耗 / 硬失败预警 / 低下载 Badcase` 三类风险并输出 `risk_tags` 与 `secondary_risk_notes`，即使客户处于宽限期也不遗漏并发流失信号；
+  - 采用标准 ISO-8601 周日历（兼容 52/53 周跨年），严格校验相邻周连续性避免缺周误关停，日期型有效期按目标周计算确保历史回测完全幂等。
+- **双模式跨会话记忆并存（防误杀 + 干预复测）**：
+  - 按 `(ak_id, rule_type)` 独立匹配规则，同一客户可同时持有 `grace_period` 与 `intervention_watch` 不再互相覆盖；
+  - 干预后恢复为任意健康态（`常规平稳` / `健康高产` / `潜力观察`）均可自动标记 **「✅ 挽留复测已恢复」**。
+- **可配置业务阈值（v0.4 新增）**：分级阈值持久化至 SQLite `rule_settings`，支持在 Web 控制台弹窗一键调参/重置并即时触发重新巡检。
+- **Agent Tool Calling 按需查库 + 精简上下文（v0.4 新增）**：
+  - 数据问答升级为最多 4 轮的 OpenAI Function Calling 循环（内置 `get_overview_kpi`、`list_customers_by_tier`、`get_customer_detail`、`get_bd_waste_ranking`、`list_memory_rules`、`get_rule_thresholds` 6 大只读工具），彻底告别全量 JSON 灌入 Prompt；
+  - 周报与 BD 话术生成采用精简聚合载荷（大盘汇总 + 异常/观察明细上限 + 标杆 Top 10），大规模客户场景下保持可控 Token 成本，并在 API 故障时自动降级本地离线引擎。
+- **并发可靠 & 飞书双向闭环（v0.3–v0.4 增强）**：
+  - Worker 采用 `WHERE id = ? AND status = 'running'` 乐观锁回写 + `AbortController` 真实请求取消，杜绝迟到任务覆写 Watchdog 熔断结果；
+  - 飞书告警卡片内嵌一键宽限/标记排查按钮，后端提供 `POST /api/feishu/callback`（支持 URL Verification 握手、Token 校验与飞书 v1/v2 卡片回调），控制台内置本地回调模拟器可离线闭环演练。
+- **本地零泄露 CSV 导入 + 零编译依赖**：基于 Node.js `>= 22.13` 原生 `node:sqlite`（WAL 模式）+ TypeScript；CSV 导入支持中英文别名映射、下载数超成功数自动钳制与数据异常告警，数据 100% 落在本地 SQLite。
 
 ---
 
@@ -100,23 +111,28 @@ tts-ops-agent/
 │   │   ├── csvImporter.ts      # 本地 CSV 解析、中英文表头映射与 upsert/replace 导入
 │   │   └── seed.ts             # 19 家虚拟客户 × 4 周全链路仿真数据生成器
 │   ├── rules/
-│   │   └── healthClassifier.ts # 全链路漏斗分级引擎、周环比计算与双模式记忆匹配
+│   │   ├── healthClassifier.ts # 多风险标签漏斗分级引擎、ISO 连续周校验与双记忆匹配
+│   │   ├── ruleConfigService.ts# 动态业务分级阈值持久化（SQLite rule_settings）
+│   │   └── weekUtils.ts        # 标准 ISO-8601 周日历计算（兼容 52/53 周跨年）
 │   ├── llm/
-│   │   └── client.ts           # OpenAI 兼容大模型调用（含离线高保真降级引擎）
+│   │   └── client.ts           # OpenAI 兼容大模型调用（Tool Calling 循环 + 精简载荷 + 异常自动降级）
 │   ├── agent/
 │   │   ├── router.ts           # Router：自然语言问答、宽限/干预记忆录入、异步派单
-│   │   ├── worker.ts           # Worker：异步巡检、全链路周报与分组话术生成
+│   │   ├── tools.ts            # Agent 6 大只读按需查库工具与精简上下文构造器
+│   │   ├── worker.ts           # Worker：乐观锁异步巡检、AbortController 超时中断与报告生成
 │   │   ├── memoryService.ts    # memory_rules 跨周期记忆增删查与过期清理
 │   │   └── watchdog.ts         # Watchdog：running 超 60s 自动标记 failed 并告警
 │   ├── integrations/
-│   │   └── feishu.ts           # 飞书自定义机器人交互式告警卡片构建与推送
+│   │   └── feishu.ts           # 飞书交互式告警卡片推送 + 快捷按钮双向回调处理器
 │   ├── scheduler/
 │   │   └── cron.ts             # node-cron 每周一 09:00 定时巡检调度
 │   ├── web/
-│   │   └── server.ts           # 本地控制台 HTTP 服务与 REST API（含 CSV 导入/模板下载）
+│   │   └── server.ts           # 本地控制台 HTTP 服务与 REST API（CSV/规则阈值/飞书回调/安全加固）
 │   └── tests/
 │       ├── memoryLoop.test.ts  # 跨会话记忆与防误杀闭环自动化测试
-│       └── funnelLoop.test.ts  # 高失败/未下载 Badcase 监测 + 干预复测 + CSV 导入闭环测试
+│       ├── funnelLoop.test.ts  # 高失败/未下载 Badcase 监测 + 干预复测 + CSV 导入闭环测试
+│       ├── reliability.test.ts # v0.3 核心边界与可靠性专项测试（T1–T8）
+│       └── v04Upgrade.test.ts  # v0.4 可配阈值 + Tool Calling + 飞书双向回调专项测试
 ├── .env.example
 ├── .gitignore
 ├── package.json
@@ -167,6 +183,9 @@ npm run chat                 # 终端对话模式（查高失败/未下载 Badca
 npm run memory:list          # 查看当前所有生效的跨周期业务记忆
 npm run test:memory          # 运行“建议关停 -> 录入宽限记忆 -> 移入宽限期观察”自动化测试
 npm run test:funnel          # 运行“高失败/低下载识别 -> 干预复测记忆 -> CSV 导入恢复验证”测试
+npm run test:reliability     # 运行 v0.3 边界可靠性专项测试（CSV钳制/缺周/乐观锁/正则/LLM降级）
+npm run test:v04             # 运行 v0.4 架构升级测试（可配阈值/Tool Calling/飞书双向回调）
+npm run test:all             # 一键运行 TypeScript 类型检查 + 全部 4 套自动化测试
 npm run watchdog:test        # 模拟任务卡死 75s，验证 Watchdog 60s 超时熔断告警
 npm run typecheck            # TypeScript 严格类型检查
 npm run daemon               # 启动后台守护服务（每周一 09:00 定时巡检 + Watchdog）
@@ -179,10 +198,10 @@ npm run daemon               # 启动后台守护服务（每周一 09:00 定时
 启动 `npm run web` 打开 `http://localhost:3789` 后，界面包含 **5 大核心能力**：
 
 1. **顶部全链路 KPI 概览**：实时聚合展示本周算力消耗与覆盖客户数、**全局生成失败率（硬失败雷达）**、**生成→下载转化率（Badcase 雷达）**，以及建议关停/空耗与记忆观察数量。
-2. **本地 CSV 一键导入 & 演示数据重置**：点击顶部 **【📥 导入 CSV 数据】** 支持拖拽或粘贴脱敏业务日志并自动重算漏斗与周环比；点击 **【🔄 重置演示数据】** 可随时还原 19 家仿真客户。
-3. **左侧「运营对话窗口（Router）」**：支持一键点击快捷演示芯片或自然语言输入（如 *“哪些客户生成了没下载或失败率高？”*、*“已对麦田知识科普馆排查Badcase并发送新版教程，观察2周”*），即时写入记忆库并联动刷新分级。
+2. **本地 CSV 导入、规则阈值配置 & 演示数据重置**：点击顶部 **【📥 导入 CSV 数据】** 支持拖拽或粘贴脱敏日志并自动重算漏斗与周环比；点击 **【🎛️ 规则阈值】** 可视化修改并持久化业务分级阈值；点击 **【🔄 重置演示数据】** 可随时还原 19 家仿真客户。
+3. **左侧「运营对话窗口（Router + Tool Calling）」**：支持一键点击快捷演示芯片或自然语言输入（如 *“哪些客户生成了没下载或失败率高？”*、*“已对麦田知识科普馆排查Badcase并发送新版教程，观察2周”*），在线模式下通过 Tool Calling 按需查库并展示调用轨迹，即时写入记忆库并联动刷新分级。
 4. **右侧「漏斗明细 / 全链路周报 / 排查挽留话术」三视图**：
-   - **漏斗与客户分级明细**：逐行展示失败率、下载率（含周环比涨跌标签）、算力消耗与分发量，支持按 8 类分级标签一键筛选；
+   - **漏斗与客户分级明细**：逐行展示失败率、下载率（含周环比涨跌标签）、算力消耗、分发量与并发风险副标签，支持按 8 类分级标签一键筛选；
    - **最新全链路周报**：结构化渲染 Markdown 周报，支持一键复制；
-   - **一键复制排查/挽留话术**：按对接 BD 自动分组，针对高失败、生成未下载 Badcase、算力空耗分别生成不同口径的可复制话术。
-5. **底部状态机、记忆管理与飞书推送**：实时查看 Worker 工单状态与 Watchdog 熔断演练；区分展示 `宽限防误杀` 与 `干预复测` 两类记忆规则；支持配置飞书群 Webhook 推送交互式告警卡片（未配置时自动提供 JSON 预览）。
+   - **一键复制排查/挽留话术**：支持在「按 BD 分组卡片」与「🤖 LLM 完整话术（Markdown）」双视图间自由切换并一键复制。
+5. **底部状态机、记忆管理与飞书双向闭环**：实时查看 Worker 工单状态与 Watchdog 熔断演练；区分展示 `宽限防误杀` 与 `干预复测` 两类记忆规则；支持配置飞书群 Webhook 推送带快捷按钮的交互式告警卡片，并在弹窗内直接模拟 `POST /api/feishu/callback` 双向回调落库。
