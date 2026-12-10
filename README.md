@@ -1,6 +1,6 @@
-# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.5.0`）
+# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.6.0`）
 
-> 一个面向 **任意 AI API / AIGC 产品 / 企业级 SaaS 商业化运营与客户留存排查** 场景的本地开箱即用 Agent 项目。采用 **领域无关通用 Schema（`id / name / owner / period / usage / outcome`）+ 多行业场景预设与自定义术语 + Router / Worker 异步解耦 + OpenAI Tool Calling 按需查库 + SQLite WAL 本地持久化 + Watchdog 乐观锁超时熔断 + 跨周期双记忆（防误杀 & 干预复测）** 架构，配备本地可视化控制台与飞书交互式双向回调闭环。
+> 一个面向 **任意 AI API / AIGC 产品 / 企业级 SaaS 商业化运营与客户留存排查** 场景的本地开箱即用 Agent 项目。采用 **领域无关通用 Schema（`id / name / owner / period / usage / outcome`）+ 多表（2/3/N 张）主键关联 CSV 导入引擎 + 多行业场景预设与自定义术语 + Router / Worker 异步解耦 + OpenAI Tool Calling 按需查库 + SQLite WAL 本地持久化 + Watchdog 乐观锁超时熔断 + 跨周期双记忆（防误杀 & 干预复测）** 架构，配备本地可视化控制台与飞书交互式双向回调闭环。
 
 ---
 
@@ -41,7 +41,22 @@ id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted
 org-alpha-01,阿尔法企业团队,李明,2026-W11,260000,4500,82,4,78,8
 ```
 
-### 2. 一键切换行业预设或自定义术语
+### 2. 支持多表关联导入（2 张 / 3 张 / N 张独立 CSV 按主键拼合，`v0.6` 新增）
+
+实际业务中，**「客户 + 负责人/BD 表」**往往来自 CRM，**「制作/生成漏斗表」**来自任务后台，**「算力账单/分发表」**来自计费或内容平台，且各表主键列名常常不统一（如 `id`、`客户编号`、`creator_id`、`billing_uid`）。
+
+- **Web 控制台方式**：点击 **【📥 导入 CSV 数据】→【🔗 多表关联导入】**，一次拖入 2~N 张表（或点击【🧪 加载 3 表关联示例】），为每张表确认角色（维度表 / 事实表）和**自己备注的关联主键列**，点击 **【🔍 预览关联结果】** 核对主键命中率、孤儿 ID 警告与合并样例后一键导入巡检。
+- **CLI 一行命令**：使用 `文件路径[:自定义主键列]` 语法一次拼合多张 CSV：
+```bash
+# 示例：客户与BD表（主键:客户编号） + 制作漏斗表（主键:creator_id） + 算力账单表（主键:billing_uid）
+npx tsx src/index.ts import-multi ./customers.csv:客户编号 ./production.csv:creator_id ./billing.csv:billing_uid upsert fact_left
+```
+- **智能合并能力**：
+  - 同表内相同 `(主键, 周期)` 多行明细自动 `SUM` 聚合；
+  - 跨多张事实表按实际存在列增量合并，绝不用缺失列覆盖他表真实指标；
+  - 支持大小写主键容错、`fact_left`（保留全部事实并标黄未建档 ID）/ `inner`（严格内连接）策略，以及单独上传维度表批量更新历史记录的负责人（如 BD/CSM 交接）。
+
+### 3. 一键切换行业预设或自定义术语
 
 在 Web 控制台点击顶部 **【🌐 业务场景】**，即可一键套用 3 套内置模板，或自由改写消耗单位、产出名称、负责人称谓与采纳动作名，看板、周报、话术与飞书卡片将全自动联动更新：
 
@@ -124,6 +139,7 @@ tts-ops-agent/
 │   ├── db/
 │   │   ├── index.ts               # SQLite WAL 连接、表初始化与旧版数据库自动无损迁移
 │   │   ├── csvImporter.ts         # 通用/中英文/旧版表头 CSV 解析、漏斗钳制与 upsert/replace 导入
+│   │   ├── multiTableImporter.ts  # 2/3/N 张表主键关联引擎（自定义主键、明细聚合、非覆盖合并与预览）
 │   │   └── seed.ts                # 19 个通用主体（cust_001..cust_019）× 4 周仿真数据生成器
 │   ├── rules/
 │   │   ├── healthClassifier.ts    # 多风险标签漏斗分级引擎、ISO 连续周校验与双记忆匹配
@@ -149,7 +165,8 @@ tts-ops-agent/
 │       ├── funnelLoop.test.ts     # 漏斗监测 + 干预复测 + CSV 导入闭环测试
 │       ├── reliability.test.ts    # 核心边界与可靠性专项测试（T1–T8）
 │       ├── v04Upgrade.test.ts     # 可配阈值 + Tool Calling + 飞书双向回调专项测试
-│       └── generalization.test.ts # 任意 ID / 旧 CSV / 旧库无损迁移 / 多场景联动测试（G1–G4）
+│       ├── generalization.test.ts # 任意 ID / 旧 CSV / 旧库无损迁移 / 多场景联动测试（G1–G4）
+│       └── multiTableImport.test.ts # 多表（2/3/N 张）异名主键关联、明细聚合与维度更新测试（M1–M5）
 ├── .env.example
 ├── .gitignore
 ├── package.json
@@ -175,11 +192,13 @@ npm run web            # 启动控制台，浏览器访问 http://localhost:3789
 
 ### 3. CLI 与全量自动化测试
 ```bash
-npx tsx src/index.ts import ./my_metrics.csv upsert  # 本地导入通用/中文/旧版 CSV
+npx tsx src/index.ts import ./my_metrics.csv upsert  # 本地导入单张脱敏 CSV 数据
+npx tsx src/index.ts import-multi ./customers.csv:客户编号 ./production.csv:creator_id upsert  # 多表关联导入
 npm run inspect              # 手动立即触发一次全链路巡检
 npm run chat                 # 终端自然语言对话模式
 npm run memory:list          # 查看当前生效的跨周期记忆
-npm run test:all             # 一键运行 TypeScript 检查 + 全部 5 套自动化测试
+npm run test:all             # 一键运行 TypeScript 检查 + 全部 6 套自动化测试
+npm run test:multitable      # 运行多表异名主键关联、明细聚合与纯维度更新测试（M1–M5）
 npm run test:generalization  # 运行任意 ID / 旧 CSV / 旧库迁移 / 多场景联动测试
 npm run watchdog:test        # 验证 Watchdog 60s 超时熔断告警
 npm run daemon               # 启动后台守护服务（每周一 09:00 定时巡检 + Watchdog）
