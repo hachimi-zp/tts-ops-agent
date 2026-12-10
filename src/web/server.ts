@@ -7,13 +7,20 @@ import { OpsRouter } from "../agent/router.js";
 import { OpsWorker } from "../agent/worker.js";
 import { TaskWatchdog } from "../agent/watchdog.js";
 import { startWeeklyScheduler } from "../scheduler/cron.js";
-import { evaluateCustomers } from "../rules/healthClassifier.js";
+import { evaluateEntities } from "../rules/healthClassifier.js";
+import {
+  applyDomainPreset,
+  getDomainProfile,
+  listDomainPresets,
+  resetDomainProfile,
+  updateDomainProfile,
+} from "../rules/domainProfileService.js";
 import {
   getRuleThresholds,
   resetRuleThresholds,
   updateRuleThresholds,
 } from "../rules/ruleConfigService.js";
-import { importUsageCsv, SAMPLE_CSV_TEMPLATE } from "../db/csvImporter.js";
+import { buildSampleCsvTemplate, importUsageCsv } from "../db/csvImporter.js";
 import { seedDatabase } from "../db/seed.js";
 import {
   handleFeishuCardCallback,
@@ -21,7 +28,9 @@ import {
 } from "../integrations/feishu.js";
 import { hasValidApiKey } from "../llm/client.js";
 import type {
-  CustomerEvaluation,
+  DomainPresetId,
+  DomainProfile,
+  EntityEvaluation,
   InspectionResult,
   MemoryRuleRow,
   RuleThresholds,
@@ -40,9 +49,9 @@ const MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
 };
 
-interface BdScriptCard {
-  bd_name: string;
-  items: CustomerEvaluation[];
+interface OwnerScriptCard {
+  owner: string;
+  items: EntityEvaluation[];
   scriptText: string;
 }
 
@@ -50,68 +59,73 @@ function fmtNum(n: number): string {
   return n.toLocaleString("zh-CN");
 }
 
-function buildBdScriptCards(
-  weekLabel: string,
-  evaluations: CustomerEvaluation[]
-): BdScriptCard[] {
+function buildOwnerScriptCards(
+  periodLabel: string,
+  evaluations: EntityEvaluation[],
+  domain: DomainProfile
+): OwnerScriptCard[] {
   const abnormal = evaluations.filter(
     (e) =>
       e.raw_tier === "建议关停" ||
       e.raw_tier === "空耗预警" ||
       e.raw_tier === "高失败预警" ||
-      e.raw_tier === "低下载预警"
+      e.raw_tier === "低采纳预警"
   );
-  const byBd = new Map<string, CustomerEvaluation[]>();
+  const byOwner = new Map<string, EntityEvaluation[]>();
   for (const item of abnormal) {
-    const list = byBd.get(item.bd_name) || [];
+    const list = byOwner.get(item.owner) || [];
     list.push(item);
-    byBd.set(item.bd_name, list);
+    byOwner.set(item.owner, list);
   }
 
-  const cards: BdScriptCard[] = [];
-  for (const [bdName, items] of byBd.entries()) {
+  const cards: OwnerScriptCard[] = [];
+  for (const [ownerName, items] of byOwner.entries()) {
     const lines: string[] = [
-      `@${bdName} 辛苦同步一下 ${weekLabel} 周 AI API 漏斗与算力巡检情况，您名下有 ${items.length} 家客户触发异常预警，麻烦协同排查跟进：`,
+      `@${ownerName} 辛苦同步一下 ${periodLabel} 周期「${domain.presetName}」健康巡检情况，您名下有 ${items.length} 个${domain.entityLabel}触发异常预警，麻烦协同排查跟进：`,
       "",
     ];
     let idx = 1;
     for (const c of items) {
       if (c.effective_tier === "高失败预警") {
         lines.push(
-          `${idx}. 【高失败排查】${c.customer_name}（AK: ${c.ak_id}）：本周发起生成 ${c.latest_tasks_submitted} 次，失败 ${c.latest_tasks_failed} 次（失败率 ${c.failure_rate}%），硬失败流失风险高。建议先联动研发查超时/限流或素材报错日志，再向客户同步避坑规范。`
+          `${idx}. 【高失败排查】${c.name}（${domain.idLabel}: ${c.id}）：本期${domain.submittedLabel} ${c.latest_submitted} 次，${domain.failedLabel} ${c.latest_failed} 次（失败率 ${c.failure_rate}%），硬失败流失风险高。建议先联动研发查超时/限流或入参报错日志，再同步避坑规范。`
         );
-      } else if (c.effective_tier === "低下载预警") {
+      } else if (c.effective_tier === "低采纳预警") {
         lines.push(
-          `${idx}. 【生成未下载 / Badcase 挽留】${c.customer_name}（AK: ${c.ak_id}）：本周生成成功 ${c.latest_tasks_succeeded} 次但仅下载 ${c.latest_tasks_downloaded} 次（下载率 ${c.download_rate}%），疑似效果不满意。建议抽检未导出样本定位 Badcase，并主动回访提供教程或积分补偿防流失。`
+          `${idx}. 【低${domain.adoptionRateLabel} / Badcase 挽留】${c.name}（${domain.idLabel}: ${c.id}）：本期${domain.succeededLabel} ${c.latest_succeeded} 次但仅${domain.adoptedLabel} ${c.latest_adopted} 次（${domain.adoptionRateLabel} ${c.adoption_rate}%），疑似效果不达预期。建议抽检未${domain.adoptedLabel}样本定位 Badcase，并主动回访提供教程或额度补偿防流失。`
         );
       } else if (c.effective_tier === "建议关停") {
         lines.push(
-          `${idx}. 【建议关停】${c.customer_name}（AK: ${c.ak_id}）：本周消耗 ${fmtNum(
-            c.latest_chars_used
-          )}，分发仅 ${fmtNum(c.latest_video_views)}，已连续 ${
-            c.consecutive_anomaly_weeks
-          } 周空耗。若无特殊上线计划拟 24 小时后限流/关停；如需申请宽限请回复原因及截止周次。`
+          `${idx}. 【建议关停】${c.name}（${domain.idLabel}: ${c.id}）：本期消耗 ${fmtNum(
+            c.latest_usage
+          )} ${domain.usageUnit}，${domain.outcomeLabel}仅 ${fmtNum(c.latest_outcome)} ${
+            domain.outcomeUnit
+          }，已连续 ${c.consecutive_anomaly_periods} 期空耗。若无特殊上线计划拟 24 小时后限流/回收配额；如需申请宽限请回复原因及截止周期。`
         );
       } else if (c.effective_tier === "空耗预警") {
         lines.push(
-          `${idx}. 【空耗预警】${c.customer_name}（AK: ${c.ak_id}）：本周首次大额空耗（消耗 ${fmtNum(
-            c.latest_chars_used
-          )}，分发 ${fmtNum(c.latest_video_views)}），麻烦 48 小时内联系确认是否为异常重试或尚未上线。`
+          `${idx}. 【空耗预警】${c.name}（${domain.idLabel}: ${c.id}）：本期首次大额空耗（消耗 ${fmtNum(
+            c.latest_usage
+          )} ${domain.usageUnit}，${domain.outcomeLabel} ${fmtNum(c.latest_outcome)} ${
+            domain.outcomeUnit
+          }），麻烦 48 小时内联系确认是否为异常重试或尚未上线。`
         );
       } else {
         const rule = c.active_memory_rule;
         lines.push(
-          `${idx}. 【${c.effective_tier}】${c.customer_name}（AK: ${c.ak_id}）：已命中跨周期记忆（${rule?.reason || "已介入跟进"}，有效期至 ${
-            rule?.valid_until || "-"
-          }），本周失败率 ${c.failure_rate}%、下载率 ${c.download_rate}%，烦请同步下最新进展~`
+          `${idx}. 【${c.effective_tier}】${c.name}（${domain.idLabel}: ${c.id}）：已命中跨周期记忆（${
+            rule?.reason || "已介入跟进"
+          }，有效期至 ${rule?.valid_until || "-"}），本期失败率 ${c.failure_rate}%、${
+            domain.adoptionRateLabel
+          } ${c.adoption_rate}%，烦请同步下最新进展~`
         );
       }
       idx++;
     }
-    lines.push("", "如有客户特殊背景或挽留动作，直接发给巡检助手写入记忆库，下周自动追踪恢复效果！");
+    lines.push("", "如有特殊业务背景或挽留动作，直接发给巡检助手写入记忆库，下期自动追踪恢复效果！");
 
     cards.push({
-      bd_name: bdName,
+      owner: ownerName,
       items,
       scriptText: lines.join("\n"),
     });
@@ -188,38 +202,37 @@ function getLatestCompletedInspection(): InspectionResult | null {
 function buildDashboardSnapshot(router: OpsRouter) {
   const db = getDb();
   const usageRows = db
-    .prepare("SELECT * FROM api_usage_weekly ORDER BY ak_id ASC, week_label ASC")
+    .prepare("SELECT * FROM usage_metrics_weekly ORDER BY id ASC, period ASC")
     .all() as unknown as UsageRow[];
   const activeMemoryRows = db
     .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
     .all() as unknown as MemoryRuleRow[];
 
   const ruleThresholds = getRuleThresholds();
-  const { weekLabel, evaluations } = evaluateCustomers(
+  const domainProfile = getDomainProfile();
+  const { periodLabel, evaluations } = evaluateEntities(
     usageRows,
     activeMemoryRows,
     undefined,
-    ruleThresholds
+    ruleThresholds,
+    domainProfile
   );
-  const totalCharsUsed = evaluations.reduce((s, e) => s + e.latest_chars_used, 0);
-  const totalVideoViews = evaluations.reduce((s, e) => s + e.latest_video_views, 0);
-  const totalTasksSubmitted = evaluations.reduce((s, e) => s + e.latest_tasks_submitted, 0);
-  const totalTasksFailed = evaluations.reduce((s, e) => s + e.latest_tasks_failed, 0);
-  const totalTasksSucceeded = evaluations.reduce((s, e) => s + e.latest_tasks_succeeded, 0);
-  const totalTasksDownloaded = evaluations.reduce((s, e) => s + e.latest_tasks_downloaded, 0);
+
+  const totalUsage = evaluations.reduce((s, e) => s + e.latest_usage, 0);
+  const totalOutcome = evaluations.reduce((s, e) => s + e.latest_outcome, 0);
+  const totalSubmitted = evaluations.reduce((s, e) => s + e.latest_submitted, 0);
+  const totalFailed = evaluations.reduce((s, e) => s + e.latest_failed, 0);
+  const totalSucceeded = evaluations.reduce((s, e) => s + e.latest_succeeded, 0);
+  const totalAdopted = evaluations.reduce((s, e) => s + e.latest_adopted, 0);
   const overallFailureRate =
-    totalTasksSubmitted > 0
-      ? Number(((totalTasksFailed / totalTasksSubmitted) * 100).toFixed(1))
-      : 0;
-  const overallDownloadRate =
-    totalTasksSucceeded > 0
-      ? Number(((totalTasksDownloaded / totalTasksSucceeded) * 100).toFixed(1))
-      : 0;
+    totalSubmitted > 0 ? Number(((totalFailed / totalSubmitted) * 100).toFixed(1)) : 0;
+  const overallAdoptionRate =
+    totalSucceeded > 0 ? Number(((totalAdopted / totalSucceeded) * 100).toFixed(1)) : 0;
 
   const shutdownList = evaluations.filter((e) => e.effective_tier === "建议关停");
   const warningList = evaluations.filter((e) => e.effective_tier === "空耗预警");
   const highFailList = evaluations.filter((e) => e.effective_tier === "高失败预警");
-  const lowDlList = evaluations.filter((e) => e.effective_tier === "低下载预警");
+  const lowAdoptList = evaluations.filter((e) => e.effective_tier === "低采纳预警");
   const graceList = evaluations.filter((e) => e.effective_tier === "宽限期观察");
   const interventionList = evaluations.filter((e) => e.effective_tier === "干预复测观察");
   const potentialList = evaluations.filter((e) => e.effective_tier === "潜力观察");
@@ -230,59 +243,61 @@ function buildDashboardSnapshot(router: OpsRouter) {
       e.raw_tier === "建议关停" ||
       e.raw_tier === "空耗预警" ||
       e.raw_tier === "高失败预警" ||
-      e.raw_tier === "低下载预警"
+      e.raw_tier === "低采纳预警"
   );
-  const highRiskChars = [...shutdownList, ...warningList].reduce(
-    (s, e) => s + e.latest_chars_used,
+  const highRiskUsage = [...shutdownList, ...warningList].reduce(
+    (s, e) => s + e.latest_usage,
     0
   );
   const wasteRatio =
-    totalCharsUsed > 0 ? Number(((highRiskChars / totalCharsUsed) * 100).toFixed(1)) : 0;
+    totalUsage > 0 ? Number(((highRiskUsage / totalUsage) * 100).toFixed(1)) : 0;
 
   const recentTasks = db
     .prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 12")
     .all() as unknown as TaskRow[];
 
-  const memories = router.memory.listRules({ referenceWeek: weekLabel });
+  const memories = router.memory.listRules({ referencePeriod: periodLabel });
   const latestInspection = getLatestCompletedInspection();
-  const bdScriptCards = buildBdScriptCards(weekLabel, evaluations);
+  const ownerScriptCards = buildOwnerScriptCards(periodLabel, evaluations, domainProfile);
 
   return {
-    weekLabel,
+    periodLabel,
+    domainProfile,
+    domainPresets: listDomainPresets(),
     ruleThresholds,
     kpi: {
-      totalCustomers: evaluations.length,
-      totalCharsUsed,
-      totalVideoViews,
-      totalTasksSubmitted,
-      totalTasksFailed,
-      totalTasksSucceeded,
-      totalTasksDownloaded,
+      totalEntities: evaluations.length,
+      totalUsage,
+      totalOutcome,
+      totalSubmitted,
+      totalFailed,
+      totalSucceeded,
+      totalAdopted,
       overallFailureRate,
-      overallDownloadRate,
-      abnormalCustomerCount: abnormalRawList.length,
+      overallAdoptionRate,
+      abnormalEntityCount: abnormalRawList.length,
       shutdownCount: shutdownList.length,
       warningCount: warningList.length,
       highFailCount: highFailList.length,
-      lowDownloadCount: lowDlList.length,
+      lowAdoptionCount: lowAdoptList.length,
       graceCount: graceList.length,
       interventionCount: interventionList.length,
       potentialCount: potentialList.length,
       healthyCount: healthyList.length,
-      highRiskChars,
+      highRiskUsage,
       wasteRatio,
     },
     evaluations,
-    bdScriptCards,
+    ownerScriptCards,
     latestInspection: latestInspection
       ? {
           taskId: latestInspection.taskId,
-          weekLabel: latestInspection.weekLabel,
+          periodLabel: latestInspection.periodLabel,
           generatedAt: latestInspection.generatedAt,
           llmMode: latestInspection.llmMode,
           model: latestInspection.model,
           healthReportMarkdown: latestInspection.healthReportMarkdown,
-          bdScriptsMarkdown: latestInspection.bdScriptsMarkdown,
+          ownerScriptsMarkdown: latestInspection.ownerScriptsMarkdown,
         }
       : null,
     tasks: recentTasks.map((t) => {
@@ -326,7 +341,6 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
   watchdog.start();
   startWeeklyScheduler(router, "0 9 * * 1");
 
-  // 如果数据库还没有任何已完成的巡检周报，启动时自动触发一次初始化巡检，打开页面即有完整报告
   if (!getLatestCompletedInspection()) {
     router.dispatchWeeklyInspection("manual");
   }
@@ -341,6 +355,68 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       if (method === "GET" && pathname === "/api/dashboard") {
         const snapshot = buildDashboardSnapshot(router);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/domain") {
+        sendJson(res, 200, {
+          ok: true,
+          domainProfile: getDomainProfile(),
+          presets: listDomainPresets(),
+        });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/domain") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as Partial<DomainProfile> & {
+              applyPresetOnly?: boolean;
+              applyRecommendedThresholds?: boolean;
+            })
+          : {};
+
+        let updatedProfile: DomainProfile;
+        if (
+          body.applyPresetOnly &&
+          body.presetId &&
+          body.presetId !== "custom"
+        ) {
+          const applied = applyDomainPreset(
+            body.presetId as Exclude<DomainPresetId, "custom">,
+            Boolean(body.applyRecommendedThresholds)
+          );
+          updatedProfile = applied.profile;
+        } else {
+          updatedProfile = updateDomainProfile(body);
+          if (body.applyRecommendedThresholds && body.presetId && body.presetId !== "custom") {
+            const preset = listDomainPresets().find((p) => p.presetId === body.presetId);
+            if (preset) {
+              updateRuleThresholds(preset.recommendedThresholds);
+            }
+          }
+        }
+
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          domainProfile: updatedProfile,
+          ruleThresholds: getRuleThresholds(),
+          ack,
+          message: `业务场景已切换为「${updatedProfile.presetName}」，并已触发重新巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/domain/reset") {
+        const profile = resetDomainProfile();
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          domainProfile: profile,
+          ack,
+          message: `已恢复默认通用场景「${profile.presetName}」，并派发重新巡检工单 ${ack.taskId}`,
+        });
         return;
       }
 
@@ -376,12 +452,13 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "GET" && pathname === "/api/import-template") {
+        const template = buildSampleCsvTemplate(getDomainProfile());
         res.writeHead(200, {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": 'attachment; filename="ai_ops_funnel_template.csv"',
           "Cache-Control": "no-store",
         });
-        res.end("\uFEFF" + SAMPLE_CSV_TEMPLATE + "\n");
+        res.end("\uFEFF" + template + "\n");
         return;
       }
 
@@ -402,7 +479,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ok: true,
           ...result,
           ack,
-          message: `成功导入 ${result.importedRows} 行记录（${result.uniqueCustomers} 家客户，周次：${result.weeks.join("、")}），已自动派发巡检工单 ${ack.taskId}`,
+          message: `成功导入 ${result.importedRows} 行记录（${result.uniqueEntities} 个主体，周期：${result.periods.join("、")}），已自动派发巡检工单 ${ack.taskId}`,
         });
         return;
       }
@@ -414,7 +491,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ok: true,
           ...stats,
           ack,
-          message: `已重置为内置演示数据集（${stats.customers} 家客户，${stats.rows} 条记录），并触发重新巡检`,
+          message: `已重置为内置演示数据集（${stats.entities} 个主体，${stats.rows} 条记录），并触发重新巡检`,
         });
         return;
       }
@@ -439,11 +516,11 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "GET" && pathname === "/api/memory") {
-        const currentWeek = router.memory.getLatestWeek();
+        const currentPeriod = router.memory.getLatestPeriod();
         sendJson(res, 200, {
           ok: true,
-          weekLabel: currentWeek,
-          memories: router.memory.listRules({ referenceWeek: currentWeek }),
+          periodLabel: currentPeriod,
+          memories: router.memory.listRules({ referencePeriod: currentPeriod }),
         });
         return;
       }
@@ -554,7 +631,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
   await new Promise<void>((resolve) => {
     server.listen(port, "127.0.0.1", () => {
       console.log("============================================================");
-      console.log(`🌐 TTS Ops Agent 本地可视化控制台已启动！`);
+      console.log(`🌐 AI Ops Agent 本地可视化控制台已启动！`);
       console.log(`👉 访问地址：http://localhost:${port}`);
       console.log("============================================================");
       resolve();

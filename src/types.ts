@@ -1,15 +1,15 @@
 export interface UsageRow {
-  id: number;
-  ak_id: string;
-  customer_name: string;
-  bd_name: string;
-  week_label: string;
-  chars_used: number;
-  video_views: number;
-  tasks_submitted: number;
-  tasks_failed: number;
-  tasks_succeeded: number;
-  tasks_downloaded: number;
+  row_id: number;
+  id: string;
+  name: string;
+  owner: string;
+  period: string;
+  usage: number;
+  outcome: number;
+  submitted: number;
+  failed: number;
+  succeeded: number;
+  adopted: number;
   created_at?: string;
 }
 
@@ -28,8 +28,8 @@ export interface TaskRow {
 
 export interface MemoryRuleRow {
   id: number;
-  ak_id: string;
-  customer_name: string;
+  target_id: string;
+  target_name: string;
   rule_type: string;
   reason: string;
   valid_until: string;
@@ -42,7 +42,7 @@ export type HealthTier =
   | "建议关停"
   | "空耗预警"
   | "高失败预警"
-  | "低下载预警"
+  | "低采纳预警"
   | "健康高产"
   | "潜力观察"
   | "常规平稳";
@@ -50,49 +50,71 @@ export type HealthTier =
 export type EffectiveTier = HealthTier | "宽限期观察" | "干预复测观察";
 
 export type ChurnRiskSignal =
-  | "算力空耗风险"
+  | "资源空耗风险"
   | "硬失败流失风险"
   | "效果不满/Badcase流失风险"
   | "无明显风险";
 
 export type RiskTag =
-  | "算力空耗-连续异常"
-  | "算力空耗-首次预警"
+  | "资源空耗-连续异常"
+  | "资源空耗-首次预警"
   | "硬失败预警"
-  | "低下载Badcase";
+  | "低采纳Badcase";
 
-export interface RuleThresholds {
-  highBurnCharsThreshold: number;
-  lowViewThreshold: number;
-  shutdownConsecutiveWeeks: number;
-  minSubmittedForFailureRate: number;
-  highFailureRatePct: number;
-  minSucceededForDownloadRate: number;
-  lowDownloadRatePct: number;
-  healthyCharsThreshold: number;
-  healthyViewsThreshold: number;
-  potentialMaxCharsThreshold: number;
-  potentialViewsThreshold: number;
+export type DomainPresetId = "general_ai_api" | "aigc_media" | "enterprise_saas" | "custom";
+
+export interface DomainProfile {
+  presetId: DomainPresetId;
+  presetName: string;
+  appTitle: string;
+  appSubtitle: string;
+  entityLabel: string;
+  idLabel: string;
+  ownerLabel: string;
+  usageLabel: string;
+  usageUnit: string;
+  outcomeLabel: string;
+  outcomeUnit: string;
+  submittedLabel: string;
+  failedLabel: string;
+  succeededLabel: string;
+  adoptedLabel: string;
+  adoptionRateLabel: string;
+  sampleIdPrefix: string;
 }
 
-export interface CustomerEvaluation {
-  ak_id: string;
-  customer_name: string;
-  bd_name: string;
-  latest_week: string;
-  latest_chars_used: number;
-  latest_video_views: number;
-  latest_tasks_submitted: number;
-  latest_tasks_failed: number;
-  latest_tasks_succeeded: number;
-  latest_tasks_downloaded: number;
+export interface RuleThresholds {
+  highBurnUsageThreshold: number;
+  lowOutcomeThreshold: number;
+  shutdownConsecutivePeriods: number;
+  minSubmittedForFailureRate: number;
+  highFailureRatePct: number;
+  minSucceededForAdoptionRate: number;
+  lowAdoptionRatePct: number;
+  healthyUsageThreshold: number;
+  healthyOutcomeThreshold: number;
+  potentialMaxUsageThreshold: number;
+  potentialOutcomeThreshold: number;
+}
+
+export interface EntityEvaluation {
+  id: string;
+  name: string;
+  owner: string;
+  latest_period: string;
+  latest_usage: number;
+  latest_outcome: number;
+  latest_submitted: number;
+  latest_failed: number;
+  latest_succeeded: number;
+  latest_adopted: number;
   failure_rate: number;
-  download_rate: number;
+  adoption_rate: number;
   prev_failure_rate: number | null;
-  prev_download_rate: number | null;
+  prev_adoption_rate: number | null;
   failure_rate_delta: number | null;
-  download_rate_delta: number | null;
-  consecutive_anomaly_weeks: number;
+  adoption_rate_delta: number | null;
+  consecutive_anomaly_periods: number;
   raw_tier: HealthTier;
   effective_tier: EffectiveTier;
   churn_risk_signal: ChurnRiskSignal;
@@ -102,33 +124,36 @@ export interface CustomerEvaluation {
   active_memory_rules: MemoryRuleRow[];
   recommended_action: string;
   history: Array<{
-    week_label: string;
-    chars_used: number;
-    video_views: number;
-    tasks_submitted: number;
-    tasks_failed: number;
-    tasks_succeeded: number;
-    tasks_downloaded: number;
+    period: string;
+    usage: number;
+    outcome: number;
+    submitted: number;
+    failed: number;
+    succeeded: number;
+    adopted: number;
   }>;
 }
 
+export type CustomerEvaluation = EntityEvaluation;
+
 export interface InspectionResult {
   taskId: string;
-  weekLabel: string;
+  periodLabel: string;
   generatedAt: string;
   llmMode: "live" | "mock";
   model: string;
-  totalCustomers: number;
-  totalCharsUsed: number;
-  totalVideoViews: number;
-  totalTasksSubmitted: number;
-  totalTasksFailed: number;
-  totalTasksSucceeded: number;
-  totalTasksDownloaded: number;
+  domainProfile: DomainProfile;
+  totalEntities: number;
+  totalUsage: number;
+  totalOutcome: number;
+  totalSubmitted: number;
+  totalFailed: number;
+  totalSucceeded: number;
+  totalAdopted: number;
   overallFailureRate: number;
-  overallDownloadRate: number;
+  overallAdoptionRate: number;
   summaryCounts: Record<EffectiveTier, number>;
-  evaluations: CustomerEvaluation[];
+  evaluations: EntityEvaluation[];
   healthReportMarkdown: string;
-  bdScriptsMarkdown: string;
+  ownerScriptsMarkdown: string;
 }

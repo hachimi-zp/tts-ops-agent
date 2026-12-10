@@ -1,29 +1,33 @@
 import type {
   ChurnRiskSignal,
-  CustomerEvaluation,
+  DomainProfile,
   EffectiveTier,
+  EntityEvaluation,
   HealthTier,
   MemoryRuleRow,
   RiskTag,
   RuleThresholds,
   UsageRow,
 } from "../types.js";
+import { DEFAULT_DOMAIN_PROFILE } from "./domainProfileService.js";
 import { DEFAULT_RULE_THRESHOLDS } from "./ruleConfigService.js";
 import { isNextIsoWeek, isoWeekToDateRange, parseIsoWeek } from "./weekUtils.js";
 
 /**
- * 判定单周是否属于“高耗低播（算力空耗）”
+ * 判定单周期是否属于“高耗低产（资源空耗）”
  */
-export function isHighBurnLowView(
-  charsUsed: number,
-  videoViews: number,
+export function isHighBurnLowOutcome(
+  usage: number,
+  outcome: number,
   thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
 ): boolean {
-  return charsUsed > thresholds.highBurnCharsThreshold && videoViews < thresholds.lowViewThreshold;
+  return usage > thresholds.highBurnUsageThreshold && outcome < thresholds.lowOutcomeThreshold;
 }
 
+export const isHighBurnLowView = isHighBurnLowOutcome;
+
 /**
- * 判定单周是否属于“高失败预警（硬失败/超时流失高危）”
+ * 判定单周期是否属于“高失败预警（硬失败/超时流失高危）”
  */
 export function isHighFailureRate(
   submitted: number,
@@ -37,18 +41,20 @@ export function isHighFailureRate(
 }
 
 /**
- * 判定单周是否属于“低下载预警（生成未下载 · 效果不满/Badcase 雷达）”
+ * 判定单周期是否属于“低采纳预警（成功但未采纳/未下载 · Badcase 雷达）”
  */
-export function isLowDownloadRate(
+export function isLowAdoptionRate(
   succeeded: number,
-  downloaded: number,
+  adopted: number,
   thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
 ): boolean {
   return (
-    succeeded >= thresholds.minSucceededForDownloadRate &&
-    (downloaded / succeeded) * 100 < thresholds.lowDownloadRatePct
+    succeeded >= thresholds.minSucceededForAdoptionRate &&
+    (adopted / succeeded) * 100 < thresholds.lowAdoptionRatePct
   );
 }
+
+export const isLowDownloadRate = isLowAdoptionRate;
 
 function calcPct(numerator: number, denominator: number): number {
   if (denominator <= 0) return 0;
@@ -57,11 +63,11 @@ function calcPct(numerator: number, denominator: number): number {
 
 /**
  * 校验 memory_rules 中的有效期（支持 YYYY-Www 周次格式或 YYYY-MM-DD 日期格式）
- * 当 validUntil 为日期格式且 targetWeek 为合法 ISO 周次时，基于目标周起始时间判定以保证历史回测幂等。
+ * 当 validUntil 为日期格式且 targetPeriod 为合法 ISO 周次时，基于目标周起始时间判定以保证历史回测幂等。
  */
-export function isRuleValidForWeek(validUntil: string, targetWeek: string): boolean {
+export function isRuleValidForWeek(validUntil: string, targetPeriod: string): boolean {
   const trimmedValid = validUntil.trim();
-  const trimmedTarget = targetWeek.trim();
+  const trimmedTarget = targetPeriod.trim();
 
   if (parseIsoWeek(trimmedValid) && parseIsoWeek(trimmedTarget)) {
     return trimmedValid >= trimmedTarget;
@@ -84,98 +90,100 @@ export function isRuleValidForWeek(validUntil: string, targetWeek: string): bool
 }
 
 /**
- * 核心业务规则引擎（v0.3 可靠性增强版）：
- * 1. 并行评估三类风险并保留 risk_tags 多标签与次级并发风险提示，不掩盖并发异常；
- * 2. 严格按 ISO 周次连续性计算连续异常周与周环比，避免缺周误判；
- * 3. 按 (ak_id, rule_type) 独立索引记忆规则，允许同一客户同时持有宽限期与干预复测记忆；
- * 4. 干预恢复提示覆盖所有健康态（常规平稳 / 健康高产 / 潜力观察）。
+ * 核心通用健康度规则引擎（v0.5 领域无关版）：
+ * 1. 基于通用字段（id / name / owner / period / usage / outcome / submitted / failed / succeeded / adopted）评估；
+ * 2. 并行计算多风险标签并保留并发风险警示；
+ * 3. 严格按 ISO 周次连续性计算连续异常周期与周环比，避免缺周误判；
+ * 4. 按 (target_id, rule_type) 独立匹配宽限防误杀与干预复测双记忆；
+ * 5. 动态引用当前 DomainProfile 文案，自动适配 LLM API / AIGC / SaaS 等任意行业。
  */
-export function evaluateCustomers(
+export function evaluateEntities(
   rows: UsageRow[],
   memoryRules: MemoryRuleRow[],
-  specifiedWeek?: string,
-  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS
-): { weekLabel: string; evaluations: CustomerEvaluation[] } {
+  specifiedPeriod?: string,
+  thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS,
+  domain: DomainProfile = DEFAULT_DOMAIN_PROFILE
+): { periodLabel: string; evaluations: EntityEvaluation[] } {
   if (rows.length === 0) {
-    return { weekLabel: specifiedWeek || "N/A", evaluations: [] };
+    return { periodLabel: specifiedPeriod || "N/A", evaluations: [] };
   }
 
-  const allWeeks = Array.from(new Set(rows.map((r) => r.week_label))).sort();
-  const targetWeek = specifiedWeek || allWeeks[allWeeks.length - 1];
+  const allPeriods = Array.from(new Set(rows.map((r) => r.period))).sort();
+  const targetPeriod = specifiedPeriod || allPeriods[allPeriods.length - 1];
 
   const grouped = new Map<string, UsageRow[]>();
   for (const row of rows) {
-    if (row.week_label > targetWeek) continue;
-    const list = grouped.get(row.ak_id) || [];
+    if (row.period > targetPeriod) continue;
+    const list = grouped.get(row.id) || [];
     list.push(row);
-    grouped.set(row.ak_id, list);
+    grouped.set(row.id, list);
   }
 
-  // 按 (ak_id, rule_type) 分别保留最新生效规则，避免双模式记忆互相覆盖
-  const activeRulesByAk = new Map<string, Map<string, MemoryRuleRow>>();
+  // 按 (target_id, rule_type) 分别保留最新生效规则，避免双模式记忆互相覆盖
+  const activeRulesById = new Map<string, Map<string, MemoryRuleRow>>();
   for (const rule of memoryRules) {
     if (rule.is_active !== 1) continue;
-    if (!isRuleValidForWeek(rule.valid_until, targetWeek)) continue;
-    let typeMap = activeRulesByAk.get(rule.ak_id);
+    if (!isRuleValidForWeek(rule.valid_until, targetPeriod)) continue;
+    let typeMap = activeRulesById.get(rule.target_id);
     if (!typeMap) {
       typeMap = new Map<string, MemoryRuleRow>();
-      activeRulesByAk.set(rule.ak_id, typeMap);
+      activeRulesById.set(rule.target_id, typeMap);
     }
     if (!typeMap.has(rule.rule_type)) {
       typeMap.set(rule.rule_type, rule);
     }
   }
 
-  const evaluations: CustomerEvaluation[] = [];
+  const evaluations: EntityEvaluation[] = [];
 
-  for (const [akId, historyRows] of grouped.entries()) {
-    historyRows.sort((a, b) => a.week_label.localeCompare(b.week_label));
+  for (const [entityId, historyRows] of grouped.entries()) {
+    historyRows.sort((a, b) => a.period.localeCompare(b.period));
     const latest = historyRows[historyRows.length - 1];
-    if (!latest || latest.week_label !== targetWeek) {
+    if (!latest || latest.period !== targetPeriod) {
       continue;
     }
 
     // 仅当相邻记录严格为 ISO 上一周时才计算周环比，防止缺周跨期失真
     const candidatePrev = historyRows.length >= 2 ? historyRows[historyRows.length - 2] : null;
     const prev =
-      candidatePrev && isNextIsoWeek(candidatePrev.week_label, latest.week_label)
+      candidatePrev && isNextIsoWeek(candidatePrev.period, latest.period)
         ? candidatePrev
         : null;
 
-    const latestSubmitted = latest.tasks_submitted ?? 0;
-    const latestFailed = latest.tasks_failed ?? 0;
-    const latestSucceeded = latest.tasks_succeeded ?? 0;
-    const latestDownloaded = latest.tasks_downloaded ?? 0;
+    const latestSubmitted = latest.submitted ?? 0;
+    const latestFailed = latest.failed ?? 0;
+    const latestSucceeded = latest.succeeded ?? 0;
+    const latestAdopted = latest.adopted ?? 0;
 
     const failureRate = calcPct(latestFailed, latestSubmitted);
-    const downloadRate = calcPct(latestDownloaded, latestSucceeded);
+    const adoptionRate = calcPct(latestAdopted, latestSucceeded);
 
     const prevFailureRate =
-      prev && (prev.tasks_submitted ?? 0) > 0
-        ? calcPct(prev.tasks_failed ?? 0, prev.tasks_submitted ?? 0)
+      prev && (prev.submitted ?? 0) > 0
+        ? calcPct(prev.failed ?? 0, prev.submitted ?? 0)
         : null;
-    const prevDownloadRate =
-      prev && (prev.tasks_succeeded ?? 0) > 0
-        ? calcPct(prev.tasks_downloaded ?? 0, prev.tasks_succeeded ?? 0)
+    const prevAdoptionRate =
+      prev && (prev.succeeded ?? 0) > 0
+        ? calcPct(prev.adopted ?? 0, prev.succeeded ?? 0)
         : null;
 
     const failureRateDelta =
       prevFailureRate !== null ? Number((failureRate - prevFailureRate).toFixed(1)) : null;
-    const downloadRateDelta =
-      prevDownloadRate !== null ? Number((downloadRate - prevDownloadRate).toFixed(1)) : null;
+    const adoptionRateDelta =
+      prevAdoptionRate !== null ? Number((adoptionRate - prevAdoptionRate).toFixed(1)) : null;
 
-    // 统计连续高耗低播周数（严格校验相邻 ISO 周次连续性）
-    let consecutiveAnomalyWeeks = 0;
+    // 统计连续高耗低产周期数（严格校验相邻 ISO 周次连续性）
+    let consecutiveAnomalyPeriods = 0;
     for (let i = historyRows.length - 1; i >= 0; i--) {
       const item = historyRows[i];
       if (
         i < historyRows.length - 1 &&
-        !isNextIsoWeek(item.week_label, historyRows[i + 1].week_label)
+        !isNextIsoWeek(item.period, historyRows[i + 1].period)
       ) {
         break;
       }
-      if (isHighBurnLowView(item.chars_used, item.video_views, thresholds)) {
-        consecutiveAnomalyWeeks++;
+      if (isHighBurnLowOutcome(item.usage, item.outcome, thresholds)) {
+        consecutiveAnomalyPeriods++;
       } else {
         break;
       }
@@ -183,44 +191,44 @@ export function evaluateCustomers(
 
     // 并行评估三类风险信号并生成多标签
     const highFailure = isHighFailureRate(latestSubmitted, latestFailed, thresholds);
-    const lowDownload = isLowDownloadRate(latestSucceeded, latestDownloaded, thresholds);
+    const lowAdoption = isLowAdoptionRate(latestSucceeded, latestAdopted, thresholds);
     const riskTags: RiskTag[] = [];
-    if (consecutiveAnomalyWeeks >= thresholds.shutdownConsecutiveWeeks) {
-      riskTags.push("算力空耗-连续异常");
-    } else if (consecutiveAnomalyWeeks >= 1) {
-      riskTags.push("算力空耗-首次预警");
+    if (consecutiveAnomalyPeriods >= thresholds.shutdownConsecutivePeriods) {
+      riskTags.push("资源空耗-连续异常");
+    } else if (consecutiveAnomalyPeriods >= 1) {
+      riskTags.push("资源空耗-首次预警");
     }
     if (highFailure) {
       riskTags.push("硬失败预警");
     }
-    if (lowDownload) {
-      riskTags.push("低下载Badcase");
+    if (lowAdoption) {
+      riskTags.push("低采纳Badcase");
     }
 
-    // 判定主原始健康度分级与主流失信号（保持既有优先级口径向后兼容）
+    // 判定主原始健康度分级与主流失信号
     let rawTier: HealthTier;
     let churnRiskSignal: ChurnRiskSignal = "无明显风险";
 
-    if (consecutiveAnomalyWeeks >= thresholds.shutdownConsecutiveWeeks) {
+    if (consecutiveAnomalyPeriods >= thresholds.shutdownConsecutivePeriods) {
       rawTier = "建议关停";
-      churnRiskSignal = "算力空耗风险";
-    } else if (consecutiveAnomalyWeeks >= 1) {
+      churnRiskSignal = "资源空耗风险";
+    } else if (consecutiveAnomalyPeriods >= 1) {
       rawTier = "空耗预警";
-      churnRiskSignal = "算力空耗风险";
+      churnRiskSignal = "资源空耗风险";
     } else if (highFailure) {
       rawTier = "高失败预警";
       churnRiskSignal = "硬失败流失风险";
-    } else if (lowDownload) {
-      rawTier = "低下载预警";
+    } else if (lowAdoption) {
+      rawTier = "低采纳预警";
       churnRiskSignal = "效果不满/Badcase流失风险";
     } else if (
-      latest.chars_used >= thresholds.healthyCharsThreshold &&
-      latest.video_views >= thresholds.healthyViewsThreshold
+      latest.usage >= thresholds.healthyUsageThreshold &&
+      latest.outcome >= thresholds.healthyOutcomeThreshold
     ) {
       rawTier = "健康高产";
     } else if (
-      latest.chars_used < thresholds.potentialMaxCharsThreshold &&
-      latest.video_views >= thresholds.potentialViewsThreshold
+      latest.usage < thresholds.potentialMaxUsageThreshold &&
+      latest.outcome >= thresholds.potentialOutcomeThreshold
     ) {
       rawTier = "潜力观察";
     } else {
@@ -228,10 +236,10 @@ export function evaluateCustomers(
     }
 
     // 按 rule_type 独立匹配双模式跨周期记忆
-    const akRuleMap = activeRulesByAk.get(akId);
-    const graceRule = akRuleMap?.get("grace_period") || null;
-    const interventionRule = akRuleMap?.get("intervention_watch") || null;
-    const activeMemoryRules = akRuleMap ? Array.from(akRuleMap.values()) : [];
+    const entityRuleMap = activeRulesById.get(entityId);
+    const graceRule = entityRuleMap?.get("grace_period") || null;
+    const interventionRule = entityRuleMap?.get("intervention_watch") || null;
+    const activeMemoryRules = entityRuleMap ? Array.from(entityRuleMap.values()) : [];
 
     let activeRule: MemoryRuleRow | null = null;
     let effectiveTier: EffectiveTier = rawTier;
@@ -239,14 +247,14 @@ export function evaluateCustomers(
     const secondaryRiskNotes: string[] = [];
 
     const deltaHint =
-      downloadRateDelta !== null || failureRateDelta !== null
+      adoptionRateDelta !== null || failureRateDelta !== null
         ? `（周环比：失败率 ${
             failureRateDelta !== null
               ? `${failureRateDelta >= 0 ? "+" : ""}${failureRateDelta}%`
               : "-"
-          }，下载率 ${
-            downloadRateDelta !== null
-              ? `${downloadRateDelta >= 0 ? "+" : ""}${downloadRateDelta}%`
+          }，${domain.adoptionRateLabel} ${
+            adoptionRateDelta !== null
+              ? `${adoptionRateDelta >= 0 ? "+" : ""}${adoptionRateDelta}%`
               : "-"
           }）`
         : "";
@@ -256,14 +264,14 @@ export function evaluateCustomers(
         secondaryRiskNotes.push(
           interventionRule
             ? `并发高失败（${failureRate}%，已在干预观察至 ${interventionRule.valid_until}）`
-            : `并发高失败预警（失败率 ${failureRate}%，需同步排查超时/素材日志）`
+            : `并发高失败预警（失败率 ${failureRate}%，需同步排查超时/限流日志）`
         );
       }
-      if (lowDownload) {
+      if (lowAdoption) {
         secondaryRiskNotes.push(
           interventionRule
-            ? `并发低下载（${downloadRate}%，已在干预观察至 ${interventionRule.valid_until}）`
-            : `并发低下载 Badcase（下载率 ${downloadRate}%，建议抽检未导出样本）`
+            ? `并发低${domain.adoptionRateLabel}（${adoptionRate}%，已在干预观察至 ${interventionRule.valid_until}）`
+            : `并发低${domain.adoptionRateLabel} Badcase（${domain.adoptionRateLabel} ${adoptionRate}%，建议抽检未${domain.adoptedLabel}样本）`
         );
       }
     };
@@ -271,50 +279,49 @@ export function evaluateCustomers(
     if (graceRule && (rawTier === "建议关停" || rawTier === "空耗预警")) {
       effectiveTier = "宽限期观察";
       activeRule = graceRule;
-      recommendedAction = `暂缓关停（有效期至 ${graceRule.valid_until}）：BD 备注「${graceRule.reason}」`;
+      recommendedAction = `暂缓关停（有效期至 ${graceRule.valid_until}）：${domain.ownerLabel}备注「${graceRule.reason}」`;
       collectSecondaryFunnelNotes(false);
-    } else if (interventionRule && (rawTier === "高失败预警" || rawTier === "低下载预警")) {
+    } else if (interventionRule && (rawTier === "高失败预警" || rawTier === "低采纳预警")) {
       effectiveTier = "干预复测观察";
       activeRule = interventionRule;
       recommendedAction = `已介入排查观察中（至 ${interventionRule.valid_until}）${deltaHint}：备注「${interventionRule.reason}」`;
-      if (rawTier === "高失败预警" && lowDownload) {
-        secondaryRiskNotes.push(`并发低下载 Badcase（下载率 ${downloadRate}%）`);
+      if (rawTier === "高失败预警" && lowAdoption) {
+        secondaryRiskNotes.push(`并发低${domain.adoptionRateLabel} Badcase（${domain.adoptionRateLabel} ${adoptionRate}%）`);
       }
     } else {
       activeRule = interventionRule || graceRule || activeMemoryRules[0] || null;
       switch (rawTier) {
         case "建议关停":
-          recommendedAction = `已连续 ${consecutiveAnomalyWeeks} 周高耗低播，建议立即限流/关停 API 配额，由 BD 通知客户核查`;
+          recommendedAction = `已连续 ${consecutiveAnomalyPeriods} 周高耗低产，建议立即限流/回收配额，由${domain.ownerLabel}通知${domain.entityLabel}核查`;
           collectSecondaryFunnelNotes(false);
           break;
         case "空耗预警":
-          recommendedAction =
-            "本周首次出现大额空耗（0 产出/极低分发），建议 BD 48 小时内联系客户排查接口调用或发布异常";
+          recommendedAction = `本周首次出现大额资源空耗（低${domain.outcomeLabel}），建议${domain.ownerLabel} 48 小时内联系${domain.entityLabel}排查调用异常或上线节奏`;
           collectSecondaryFunnelNotes(false);
           break;
         case "高失败预警":
-          recommendedAction = `生成失败率高达 ${failureRate}%（失败 ${latestFailed}/${latestSubmitted}）${deltaHint}，优先核查超时/限流日志与客户素材规范，防止硬失败劝退流失`;
-          if (lowDownload) {
-            secondaryRiskNotes.push(`并发低下载 Badcase（下载率 ${downloadRate}%）`);
+          recommendedAction = `${domain.failedLabel}率高达 ${failureRate}%（${latestFailed}/${latestSubmitted}）${deltaHint}，优先核查超时/限流日志与入参规范，防止硬失败劝退流失`;
+          if (lowAdoption) {
+            secondaryRiskNotes.push(`并发低${domain.adoptionRateLabel} Badcase（${domain.adoptionRateLabel} ${adoptionRate}%）`);
           }
           break;
-        case "低下载预警":
-          recommendedAction = `生成成功 ${latestSucceeded} 次但仅下载 ${latestDownloaded} 次（下载率 ${downloadRate}%）${deltaHint}，建议抽检 Badcase 并主动回访挽留`;
+        case "低采纳预警":
+          recommendedAction = `${domain.succeededLabel} ${latestSucceeded} 次但仅${domain.adoptedLabel} ${latestAdopted} 次（${domain.adoptionRateLabel} ${adoptionRate}%）${deltaHint}，建议抽检 Badcase 并主动回访挽留`;
           break;
         case "健康高产":
           recommendedAction = interventionRule
             ? `✅ 挽留复测已恢复（当前：健康高产）${deltaHint}（原干预备注：${interventionRule.reason}）`
-            : "生成漏斗与算力 ROI 表现优秀，建议维持高优先级配额与稳定保障";
+            : `漏斗转化与资源 ROI 表现优秀，建议维持高优先级配额与稳定保障`;
           break;
         case "潜力观察":
           recommendedAction = interventionRule
             ? `✅ 挽留复测已恢复（当前：潜力观察）${deltaHint}（原干预备注：${interventionRule.reason}）`
-            : "低消耗撬动高分发（高杠杆潜力），建议 BD 主动触达提供进阶资源包或定制权益";
+            : `低消耗撬动高${domain.outcomeLabel}（高杠杆潜力），建议${domain.ownerLabel}主动触达提供进阶资源包或定制权益`;
           break;
         case "常规平稳":
           recommendedAction = interventionRule
             ? `✅ 挽留复测已恢复平稳${deltaHint}（原干预备注：${interventionRule.reason}）`
-            : "生成、下载与分发均处于正常区间，保持常规监控即可";
+            : `${domain.submittedLabel}、${domain.adoptedLabel}与${domain.outcomeLabel}均处于正常区间，保持常规监控即可`;
           break;
       }
     }
@@ -324,23 +331,23 @@ export function evaluateCustomers(
     }
 
     evaluations.push({
-      ak_id: akId,
-      customer_name: latest.customer_name,
-      bd_name: latest.bd_name,
-      latest_week: latest.week_label,
-      latest_chars_used: latest.chars_used,
-      latest_video_views: latest.video_views,
-      latest_tasks_submitted: latestSubmitted,
-      latest_tasks_failed: latestFailed,
-      latest_tasks_succeeded: latestSucceeded,
-      latest_tasks_downloaded: latestDownloaded,
+      id: entityId,
+      name: latest.name,
+      owner: latest.owner,
+      latest_period: latest.period,
+      latest_usage: latest.usage,
+      latest_outcome: latest.outcome,
+      latest_submitted: latestSubmitted,
+      latest_failed: latestFailed,
+      latest_succeeded: latestSucceeded,
+      latest_adopted: latestAdopted,
       failure_rate: failureRate,
-      download_rate: downloadRate,
+      adoption_rate: adoptionRate,
       prev_failure_rate: prevFailureRate,
-      prev_download_rate: prevDownloadRate,
+      prev_adoption_rate: prevAdoptionRate,
       failure_rate_delta: failureRateDelta,
-      download_rate_delta: downloadRateDelta,
-      consecutive_anomaly_weeks: consecutiveAnomalyWeeks,
+      adoption_rate_delta: adoptionRateDelta,
+      consecutive_anomaly_periods: consecutiveAnomalyPeriods,
       raw_tier: rawTier,
       effective_tier: effectiveTier,
       churn_risk_signal: churnRiskSignal,
@@ -350,13 +357,13 @@ export function evaluateCustomers(
       active_memory_rules: activeMemoryRules,
       recommended_action: recommendedAction,
       history: historyRows.map((h) => ({
-        week_label: h.week_label,
-        chars_used: h.chars_used,
-        video_views: h.video_views,
-        tasks_submitted: h.tasks_submitted ?? 0,
-        tasks_failed: h.tasks_failed ?? 0,
-        tasks_succeeded: h.tasks_succeeded ?? 0,
-        tasks_downloaded: h.tasks_downloaded ?? 0,
+        period: h.period,
+        usage: h.usage,
+        outcome: h.outcome,
+        submitted: h.submitted ?? 0,
+        failed: h.failed ?? 0,
+        succeeded: h.succeeded ?? 0,
+        adopted: h.adopted ?? 0,
       })),
     });
   }
@@ -364,7 +371,7 @@ export function evaluateCustomers(
   const order: Record<EffectiveTier, number> = {
     建议关停: 1,
     高失败预警: 2,
-    低下载预警: 3,
+    低采纳预警: 3,
     空耗预警: 4,
     宽限期观察: 5,
     干预复测观察: 6,
@@ -376,8 +383,10 @@ export function evaluateCustomers(
     (a, b) =>
       order[a.effective_tier] - order[b.effective_tier] ||
       b.failure_rate - a.failure_rate ||
-      b.latest_chars_used - a.latest_chars_used
+      b.latest_usage - a.latest_usage
   );
 
-  return { weekLabel: targetWeek, evaluations };
+  return { periodLabel: targetPeriod, evaluations };
 }
+
+export const evaluateCustomers = evaluateEntities;

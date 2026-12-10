@@ -13,15 +13,16 @@
       <div class="brand-group">
         <div class="brand-logo">⚡</div>
         <div>
-          <h1>AI API 漏斗监测与算力治理控制台</h1>
-          <p class="brand-subtitle">Router / Worker 解耦 · 生成失败 &amp; 未下载 Badcase 雷达 · 本地 CSV 导入 · 跨会话记忆复测</p>
+          <h1 id="appTitleHeading">AI API 漏斗监测与算力成本治理控制台</h1>
+          <p class="brand-subtitle" id="appSubtitleText">Router / Worker 解耦 · Tool Calling 按需查库 · 失败 &amp; 低采纳 Badcase 雷达 · 跨周期记忆复测</p>
         </div>
       </div>
 
       <div class="header-actions">
-        <span class="meta-pill" id="weekPill">周次：加载中...</span>
+        <span class="meta-pill" id="weekPill">周期：加载中...</span>
         <span class="meta-pill meta-pill-subtle" id="enginePill">引擎：--</span>
         <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
+        <button class="btn btn-outline" id="domainConfigBtn" type="button">🌐 业务场景</button>
         <button class="btn btn-outline" id="rulesConfigBtn" type="button">🎛️ 规则阈值</button>
         <button class="btn btn-outline" id="resetSeedBtn" type="button">🔄 重置演示数据</button>
         <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
@@ -32,27 +33,27 @@
     <!-- Area 1: Top KPI Overview Cards -->
     <section class="kpi-grid" aria-label="核心数据概览">
       <article class="kpi-card">
-        <div class="kpi-label">本周总算力消耗 &amp; 巡检客户</div>
-        <div class="kpi-value" id="kpiTotalChars">--</div>
-        <div class="kpi-sub" id="kpiTotalCustomers">覆盖 -- 家客户 · 总分发 --</div>
+        <div class="kpi-label" id="kpiUsageLabel">本期总算力消耗 &amp; 巡检主体</div>
+        <div class="kpi-value" id="kpiTotalUsage">--</div>
+        <div class="kpi-sub" id="kpiTotalEntities">覆盖 -- 个主体 · 总产出 --</div>
       </article>
 
       <article class="kpi-card kpi-card-danger">
-        <div class="kpi-label">全局生成失败率（硬失败雷达）</div>
+        <div class="kpi-label" id="kpiFailLabel">全局失败率（硬失败雷达）</div>
         <div class="kpi-value kpi-value-red" id="kpiFailureRate">--%</div>
-        <div class="kpi-sub" id="kpiFailureSub">失败 -- / 发起 -- 次 · 高失败预警 -- 家</div>
+        <div class="kpi-sub" id="kpiFailureSub">失败 -- / 发起 -- 次 · 高失败预警 -- 个</div>
       </article>
 
       <article class="kpi-card kpi-card-warn">
-        <div class="kpi-label">生成→下载转化率（Badcase 雷达）</div>
-        <div class="kpi-value kpi-value-amber" id="kpiDownloadRate">--%</div>
-        <div class="kpi-sub" id="kpiDownloadSub">下载 -- / 成功 -- 次 · 低下载预警 -- 家</div>
+        <div class="kpi-label" id="kpiAdoptLabel">成功→采纳转化率（Badcase 雷达）</div>
+        <div class="kpi-value kpi-value-amber" id="kpiAdoptionRate">--%</div>
+        <div class="kpi-sub" id="kpiAdoptionSub">采纳 -- / 成功 -- 次 · 低采纳预警 -- 个</div>
       </article>
 
       <article class="kpi-card kpi-card-purple">
         <div class="kpi-label">建议关停 / 空耗与记忆复测</div>
         <div class="kpi-value" id="kpiShutdownCount">--</div>
-        <div class="kpi-sub" id="kpiGraceSub">空耗预警 -- 家 · 宽限 -- 家 · 干预复测 -- 家</div>
+        <div class="kpi-sub" id="kpiGraceSub">空耗预警 -- 个 · 宽限 -- 个 · 干预复测 -- 个</div>
       </article>
     </section>
 
@@ -63,10 +64,10 @@
         <div class="panel-header">
           <div>
             <h2>💬 运营对话窗口（Router）</h2>
-            <p class="panel-desc">支持漏斗/Badcase 问答、录入宽限或挽留复测记忆、秒级派发巡检</p>
+            <p class="panel-desc">支持 Tool Calling 问答、录入宽限或干预复测记忆、秒级派发巡检</p>
           </div>
           <button class="btn btn-primary" id="runInspectBtn" type="button">
-            ▶ 立即执行周度巡检
+            ▶ 立即执行周期巡检
           </button>
         </div>
 
@@ -74,18 +75,18 @@
           <div class="chat-bubble chat-bubble-agent">
             <div class="bubble-author">Router Agent</div>
             <div class="bubble-body">
-              你好！我是 <strong>AI API 漏斗监测与算力治理助手</strong>。<br/>
-              你可以直接点击右上角<strong>【📥 导入 CSV 数据】</strong>挂载本地脱敏业务日志，或在下方查询<strong>高失败率 / 生成未下载（Badcase）客户</strong>、录入 <strong>BD 宽限 / 挽留复测记忆</strong>。
+              你好！我是 <strong>AI 商业化漏斗监测与成本治理助手</strong>。<br/>
+              你可以点击右上角<strong>【🌐 业务场景】</strong>一键切换行业术语（通用 LLM API / AIGC 内容生成 / 企业 SaaS），或点击<strong>【📥 导入 CSV 数据】</strong>挂载本地通用脱敏数据（支持标准 <code>id,name,owner,period,usage,outcome,...</code>）。
             </div>
           </div>
         </div>
 
-        <div class="quick-prompts">
+        <div class="quick-prompts" id="quickPromptsBar">
           <span class="quick-label">快捷演示：</span>
-          <button class="chip-btn" data-prompt="哪些客户生成了没下载或失败率高？" type="button">查高失败/未下载 Badcase</button>
-          <button class="chip-btn" data-prompt="已对麦田知识科普馆排查Badcase并发送新版教程，观察2周" type="button">录麦田 Badcase 复测</button>
-          <button class="chip-btn" data-prompt="本周哪个BD名下空耗最严重？" type="button">哪个BD空耗最严重？</button>
-          <button class="chip-btn" data-prompt="客户极速脚本测试号的BD说他们下周统一发视频，先给2周宽限期，暂时别关停" type="button">给极速脚本2周宽限</button>
+          <button class="chip-btn" id="chipBadcase" data-prompt="哪些客户采纳率低或失败率高？" type="button">查高失败/低采纳 Badcase</button>
+          <button class="chip-btn" id="chipInterv" data-prompt="已对麦田知识科普馆排查Badcase并发送新版教程，观察2周" type="button">录麦田 Badcase 复测</button>
+          <button class="chip-btn" id="chipOwner" data-prompt="本期哪个负责人名下空耗最严重？" type="button">哪个负责人空耗最严重？</button>
+          <button class="chip-btn" id="chipGrace" data-prompt="给 cust_010 极速脚本测试号2周宽限期，下周统一发布，暂时别关停" type="button">给 cust_010 2周宽限</button>
           <button class="chip-btn" data-prompt="memory list" type="button">memory list</button>
         </div>
 
@@ -94,19 +95,19 @@
             type="text"
             id="chatInput"
             class="chat-input"
-            placeholder="例如：哪些客户生成了没下载？或：已对麦田知识科普馆排查Badcase，观察2周"
+            placeholder="例如：哪些客户采纳率低或失败率高？或：给 cust_009 2周宽限期"
             autocomplete="off"
           />
           <button class="btn btn-primary" id="chatSendBtn" type="submit">发送</button>
         </form>
       </section>
 
-      <!-- Right: Health Report & BD Scripts Tabs -->
+      <!-- Right: Health Report & Owner Scripts Tabs -->
       <section class="panel report-panel">
         <div class="panel-header panel-header-tabs">
           <div class="tabs" role="tablist">
             <button class="tab-btn active" data-tab="table" role="tab" type="button">
-              📋 漏斗与客户分级明细
+              📋 漏斗与分级明细
             </button>
             <button class="tab-btn" data-tab="report" role="tab" type="button">
               📊 最新全链路周报
@@ -118,12 +119,12 @@
           <div class="tab-extra-actions" id="tabExtraActions"></div>
         </div>
 
-        <!-- Tab 1: Customer Classification Table -->
+        <!-- Tab 1: Entity Classification Table -->
         <div class="tab-pane active" id="pane-table">
           <div class="filter-bar" id="tierFilterBar">
             <button class="filter-pill active" data-tier="ALL" type="button">全部</button>
             <button class="filter-pill" data-tier="高失败预警" type="button">💥 高失败预警</button>
-            <button class="filter-pill" data-tier="低下载预警" type="button">🔍 低下载预警</button>
+            <button class="filter-pill" id="filterLowAdoptPill" data-tier="低采纳预警" type="button">🔍 低采纳预警</button>
             <button class="filter-pill" data-tier="建议关停" type="button">🔴 建议关停</button>
             <button class="filter-pill" data-tier="空耗预警" type="button">🟠 空耗预警</button>
             <button class="filter-pill" data-tier="干预复测观察" type="button">🩺 干预复测观察</button>
@@ -135,17 +136,17 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>客户名 / AK</th>
-                  <th>对接 BD</th>
-                  <th class="num">失败率 (失败/发起)</th>
-                  <th class="num">下载率 (下载/成功)</th>
-                  <th class="num">消耗 / 分发</th>
-                  <th class="center">空耗周</th>
+                  <th id="thEntityCol">名称 / ID</th>
+                  <th id="thOwnerCol">负责人</th>
+                  <th class="num" id="thFailCol">失败率 (失败/发起)</th>
+                  <th class="num" id="thAdoptCol">采纳率 (采纳/成功)</th>
+                  <th class="num" id="thUsageCol">消耗 / 有效产出</th>
+                  <th class="center">空耗期</th>
                   <th>健康度分级</th>
                   <th>排查建议 / 干预备注</th>
                 </tr>
               </thead>
-              <tbody id="customerTableBody"></tbody>
+              <tbody id="entityTableBody"></tbody>
             </table>
           </div>
         </div>
@@ -159,18 +160,18 @@
           <article class="markdown-body" id="reportContent"></article>
         </div>
 
-        <!-- Tab 3: BD Communication Scripts -->
+        <!-- Tab 3: Owner Communication Scripts -->
         <div class="tab-pane" id="pane-scripts">
           <div class="report-toolbar">
             <div class="scripts-mode-group">
-              <button class="filter-pill active" id="scriptsModeCardsBtn" type="button">📋 按 BD 分组卡片</button>
+              <button class="filter-pill active" id="scriptsModeCardsBtn" type="button">📋 按负责人分组卡片</button>
               <button class="filter-pill" id="scriptsModeLlmBtn" type="button">🤖 LLM 完整话术（Markdown）</button>
               <span class="report-meta" id="scriptsMetaInfo">来源：--</span>
             </div>
             <button class="btn btn-outline btn-sm" id="copyAllScriptsBtn" type="button">📋 复制完整话术 Markdown</button>
           </div>
-          <div class="bd-scripts-grid" id="bdScriptsContainer"></div>
-          <article class="markdown-body hidden" id="bdScriptsMarkdownView"></article>
+          <div class="bd-scripts-grid" id="ownerScriptsContainer"></div>
+          <article class="markdown-body hidden" id="ownerScriptsMarkdownView"></article>
         </div>
       </section>
     </main>
@@ -227,13 +228,13 @@
   <div class="modal-backdrop hidden" id="csvImportModal">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>📥 本地 CSV 业务数据导入（支持中英文表头）</h3>
+        <h3>📥 本地 CSV 业务数据导入（支持通用及中英文表头）</h3>
         <button class="modal-close" id="csvModalClose" type="button">✕</button>
       </div>
       <div class="modal-body">
         <div class="csv-top-bar">
           <p class="form-hint" style="margin:0;">
-            数据仅写入本机 SQLite，<strong>不上传任何外部服务器</strong>。支持拖拽/选择后台导出的脱敏 CSV，自动识别 <code>ak_id/客户名/周次/发起生成数/失败数/成功数/下载数/消耗量/分发量</code>。
+            数据仅写入本机 SQLite，<strong>不上传任何外部服务器</strong>。标准表头为 <code>id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted</code>，同时兼容中文及旧版列名（<code>ak_id/chars_used/video_views/bd_name</code>）。
           </p>
           <a class="btn btn-outline btn-sm" href="/api/import-template" download="ai_ops_funnel_template.csv">
             📄 下载标准模板
@@ -252,7 +253,7 @@
           id="csvPasteArea"
           class="csv-textarea"
           rows="6"
-          placeholder="ak_id,customer_name,bd_name,week_label,chars_used,video_views,tasks_submitted,tasks_failed,tasks_succeeded,tasks_downloaded&#10;ak_101,示例客户A,林晓峰,2026-W11,180000,12000,150,63,87,70"
+          placeholder="id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted&#10;cust_101,示例客户A,林晓峰,2026-W11,180000,12000,150,63,87,70"
         ></textarea>
 
         <div class="radio-group">
@@ -260,7 +261,7 @@
             <input type="radio" name="csvMode" value="upsert" checked />
             <div>
               <strong>增量合并（推荐）</strong>
-              <span>按 AK + 周次覆盖更新，保留历史周次以便自动对比周环比变化</span>
+              <span>按 ID + 周期覆盖更新，保留历史周期以便自动对比周环比变化</span>
             </div>
           </label>
           <label class="radio-card">
@@ -279,6 +280,82 @@
     </div>
   </div>
 
+  <!-- Domain Scenario & Terminology Config Modal -->
+  <div class="modal-backdrop hidden" id="domainModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>🌐 业务场景预设与自定义术语（开箱适配任意行业）</h3>
+        <button class="modal-close" id="domainModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="form-hint" style="margin-top:0;">
+          选择一个行业模板一键套用，或在下方自由定制任意字段展示名称。保存后控制台看板、巡检周报、沟通话术与飞书卡片将全自动联动更新。
+        </p>
+        <div class="preset-cards-grid" id="domainPresetCards"></div>
+
+        <label class="checkbox-inline">
+          <input type="checkbox" id="domainApplyThresholdsCheck" />
+          <span>切换预设时同步应用该场景的推荐分级阈值</span>
+        </label>
+
+        <div class="rules-form-grid" style="margin-top:12px;">
+          <div class="rule-field">
+            <label class="form-label" for="domAppTitle">控制台标题</label>
+            <input type="text" id="domAppTitle" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domPresetName">场景名称</label>
+            <input type="text" id="domPresetName" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domEntityLabel">主体称谓（如：客户 / 租户）</label>
+            <input type="text" id="domEntityLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domIdLabel">标识列称谓（如：ID / 租户 ID）</label>
+            <input type="text" id="domIdLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domOwnerLabel">负责人称谓（如：负责人 / CSM / 对接 BD）</label>
+            <input type="text" id="domOwnerLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domUsageLabel">资源消耗名称（如：Token消耗 / GPU时长）</label>
+            <input type="text" id="domUsageLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domUsageUnit">消耗单位（如：Tokens / Credits / 字符）</label>
+            <input type="text" id="domUsageUnit" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domOutcomeLabel">有效产出名称（如：有效产出 / 播放量 / 完成单量）</label>
+            <input type="text" id="domOutcomeLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domOutcomeUnit">产出单位（如：次 / 单）</label>
+            <input type="text" id="domOutcomeUnit" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domAdoptedLabel">采纳动作名（如：结果采纳 / 成片下载 / 结果确认）</label>
+            <input type="text" id="domAdoptedLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domAdoptionRateLabel">采纳率名称（如：采纳率 / 下载率 / 确认率）</label>
+            <input type="text" id="domAdoptionRateLabel" class="text-input" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="domSubmittedLabel">发起动作名（如：发起请求 / 发起生成 / 任务触发）</label>
+            <input type="text" id="domSubmittedLabel" class="text-input" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="domainResetBtn" type="button">恢复默认场景</button>
+        <button class="btn btn-primary" id="domainSaveBtn" type="button">保存场景并重新巡检</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Rule Thresholds Config Modal -->
   <div class="modal-backdrop hidden" id="rulesModal">
     <div class="modal-card modal-card-wide">
@@ -292,16 +369,16 @@
         </p>
         <div class="rules-form-grid">
           <div class="rule-field">
-            <label class="form-label" for="ruleHighBurnChars">空耗消耗下限（chars_used &gt;）</label>
-            <input type="number" id="ruleHighBurnChars" class="text-input" min="1000" step="10000" />
+            <label class="form-label" id="lblRuleHighBurn" for="ruleHighBurnUsage">空耗消耗下限（usage &gt;）</label>
+            <input type="number" id="ruleHighBurnUsage" class="text-input" min="1000" step="10000" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleLowViews">空耗分发上限（video_views &lt;）</label>
-            <input type="number" id="ruleLowViews" class="text-input" min="0" step="100" />
+            <label class="form-label" id="lblRuleLowOutcome" for="ruleLowOutcome">空耗产出上限（outcome &lt;）</label>
+            <input type="number" id="ruleLowOutcome" class="text-input" min="0" step="100" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleShutdownWeeks">触发建议关停连续异常周数（&ge;）</label>
-            <input type="number" id="ruleShutdownWeeks" class="text-input" min="1" max="12" step="1" />
+            <label class="form-label" for="ruleShutdownPeriods">触发建议关停连续异常周期数（&ge;）</label>
+            <input type="number" id="ruleShutdownPeriods" class="text-input" min="1" max="12" step="1" />
           </div>
           <div class="rule-field">
             <label class="form-label" for="ruleHighFailPct">高失败预警阈值（失败率 &ge; %）</label>
@@ -312,28 +389,28 @@
             <input type="number" id="ruleMinSubmitted" class="text-input" min="1" step="1" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleLowDlPct">低下载 Badcase 阈值（下载率 &lt; %）</label>
-            <input type="number" id="ruleLowDlPct" class="text-input" min="1" max="100" step="1" />
+            <label class="form-label" id="lblRuleLowAdoptPct" for="ruleLowAdoptPct">低采纳 Badcase 阈值（采纳率 &lt; %）</label>
+            <input type="number" id="ruleLowAdoptPct" class="text-input" min="1" max="100" step="1" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleMinSucceeded">低下载最小样本（成功数 &ge;）</label>
+            <label class="form-label" for="ruleMinSucceeded">低采纳最小样本（成功数 &ge;）</label>
             <input type="number" id="ruleMinSucceeded" class="text-input" min="1" step="1" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleHealthyChars">健康高产消耗下限（&ge;）</label>
-            <input type="number" id="ruleHealthyChars" class="text-input" min="1000" step="10000" />
+            <label class="form-label" for="ruleHealthyUsage">健康高产消耗下限（&ge;）</label>
+            <input type="number" id="ruleHealthyUsage" class="text-input" min="1000" step="10000" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="ruleHealthyViews">健康高产分发下限（&ge;）</label>
-            <input type="number" id="ruleHealthyViews" class="text-input" min="1000" step="5000" />
+            <label class="form-label" for="ruleHealthyOutcome">健康高产产出下限（&ge;）</label>
+            <input type="number" id="ruleHealthyOutcome" class="text-input" min="1000" step="5000" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="rulePotentialMaxChars">潜力观察消耗上限（&lt;）</label>
-            <input type="number" id="rulePotentialMaxChars" class="text-input" min="1000" step="10000" />
+            <label class="form-label" for="rulePotentialMaxUsage">潜力观察消耗上限（&lt;）</label>
+            <input type="number" id="rulePotentialMaxUsage" class="text-input" min="1000" step="10000" />
           </div>
           <div class="rule-field">
-            <label class="form-label" for="rulePotentialViews">潜力观察分发下限（&ge;）</label>
-            <input type="number" id="rulePotentialViews" class="text-input" min="1000" step="5000" />
+            <label class="form-label" for="rulePotentialOutcome">潜力观察产出下限（&ge;）</label>
+            <input type="number" id="rulePotentialOutcome" class="text-input" min="1000" step="5000" />
           </div>
         </div>
       </div>
@@ -360,7 +437,7 @@
           placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx"
         />
         <p class="form-hint">
-          仅保存在浏览器本地（不会写入代码库）。留空点击推送时，将生成标准飞书交互式卡片预览，便于本地演示。
+          仅保存在浏览器本地（不会写入代码库）。留空点击推送时，将生成标准飞书交互式卡片预览，并可直接在下方模拟点击卡片按钮回调。
         </p>
 
         <div id="feishuPreviewBox" class="feishu-preview hidden">

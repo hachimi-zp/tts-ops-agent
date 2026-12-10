@@ -1,46 +1,175 @@
 import { getDb } from "./index.js";
 import { parseIsoWeek } from "../rules/weekUtils.js";
+import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
+import type { DomainProfile } from "../types.js";
 
 export interface CsvImportResult {
   importedRows: number;
-  uniqueCustomers: number;
-  weeks: string[];
+  uniqueEntities: number;
+  periods: string[];
   mode: "upsert" | "replace";
   warnings: string[];
 }
 
 type CanonicalField =
-  | "ak_id"
-  | "customer_name"
-  | "bd_name"
-  | "week_label"
-  | "chars_used"
-  | "video_views"
-  | "tasks_submitted"
-  | "tasks_failed"
-  | "tasks_succeeded"
-  | "tasks_downloaded";
+  | "id"
+  | "name"
+  | "owner"
+  | "period"
+  | "usage"
+  | "outcome"
+  | "submitted"
+  | "failed"
+  | "succeeded"
+  | "adopted";
 
 const HEADER_ALIASES: Record<CanonicalField, string[]> = {
-  ak_id: ["ak_id", "ak", "customer_id", "uid", "客户id", "账号id", "客户ak"],
-  customer_name: ["customer_name", "customer", "name", "客户名", "客户名称", "账号名称"],
-  bd_name: ["bd_name", "bd", "owner", "csm", "对接bd", "负责人", "销售"],
-  week_label: ["week_label", "week", "period", "周次", "周期", "日期"],
-  chars_used: ["chars_used", "usage", "tokens", "credits", "消耗量", "消耗字符", "字符消耗", "积分消耗", "本周消耗"],
-  video_views: ["video_views", "views", "distribution", "分发量", "播放量", "视频分发", "有效产出"],
-  tasks_submitted: ["tasks_submitted", "submitted", "gen_total", "发起生成数", "生成请求数", "总生成数", "提交数"],
-  tasks_failed: ["tasks_failed", "failed", "gen_failed", "失败数", "生成失败数", "任务失败数"],
-  tasks_succeeded: ["tasks_succeeded", "succeeded", "gen_success", "成功数", "生成成功数", "任务成功数"],
-  tasks_downloaded: ["tasks_downloaded", "downloaded", "exported", "下载数", "导出数", "成片下载数"],
+  id: [
+    "id",
+    "account_id",
+    "customer_id",
+    "tenant_id",
+    "org_id",
+    "entity_id",
+    "uid",
+    "ak_id",
+    "ak",
+    "客户id",
+    "账号id",
+    "租户id",
+    "主体id",
+    "客户ak",
+  ],
+  name: [
+    "name",
+    "customer_name",
+    "account_name",
+    "tenant_name",
+    "entity_name",
+    "customer",
+    "客户名",
+    "客户名称",
+    "租户名称",
+    "账号名称",
+    "名称",
+  ],
+  owner: [
+    "owner",
+    "owner_name",
+    "csm",
+    "am",
+    "bd_name",
+    "bd",
+    "负责人",
+    "客户经理",
+    "客户成功经理",
+    "对接bd",
+    "对接人",
+    "销售",
+  ],
+  period: ["period", "week_label", "week", "date", "周次", "周期", "日期"],
+  usage: [
+    "usage",
+    "usage_amount",
+    "usage_units",
+    "tokens",
+    "credits",
+    "cost",
+    "chars_used",
+    "消耗量",
+    "算力消耗",
+    "资源消耗",
+    "消耗字符",
+    "字符消耗",
+    "积分消耗",
+    "本周消耗",
+  ],
+  outcome: [
+    "outcome",
+    "outcome_value",
+    "output",
+    "value",
+    "views",
+    "video_views",
+    "distribution",
+    "有效产出",
+    "业务产出",
+    "有效分发",
+    "分发量",
+    "播放量",
+    "视频分发",
+    "业务完成量",
+  ],
+  submitted: [
+    "submitted",
+    "tasks_submitted",
+    "requests",
+    "total_requests",
+    "gen_total",
+    "发起数",
+    "发起请求数",
+    "发起生成数",
+    "生成请求数",
+    "总生成数",
+    "任务触发数",
+    "提交数",
+  ],
+  failed: [
+    "failed",
+    "tasks_failed",
+    "errors",
+    "gen_failed",
+    "失败数",
+    "报错数",
+    "调用失败数",
+    "生成失败数",
+    "任务失败数",
+    "异常数",
+  ],
+  succeeded: [
+    "succeeded",
+    "tasks_succeeded",
+    "success",
+    "gen_success",
+    "成功数",
+    "调用成功数",
+    "生成成功数",
+    "任务成功数",
+    "完成数",
+  ],
+  adopted: [
+    "adopted",
+    "downloaded",
+    "exported",
+    "accepted",
+    "confirmed",
+    "tasks_downloaded",
+    "采纳数",
+    "结果采纳数",
+    "下载数",
+    "导出数",
+    "成片下载数",
+    "确认数",
+  ],
 };
 
-export const SAMPLE_CSV_TEMPLATE = [
-  "ak_id,customer_name,bd_name,week_label,chars_used,video_views,tasks_submitted,tasks_failed,tasks_succeeded,tasks_downloaded",
-  "ak_101,示例-高失败英语口语客户,林晓峰,2026-W11,180000,12000,150,63,87,70",
-  "ak_102,示例-生成未下载Badcase客户,陈思瑶,2026-W11,260000,4500,82,4,78,8",
-  "ak_103,示例-健康高产客户,周明远,2026-W11,640000,210000,120,3,117,102",
-  "ak_104,示例-高耗低播空耗客户,赵婉清,2026-W11,720000,180,190,10,180,12",
-].join("\n");
+/**
+ * 根据当前业务场景生成简洁通用的标准 CSV 模板（10 列通用表头）
+ */
+export function buildSampleCsvTemplate(
+  profile: DomainProfile = DEFAULT_DOMAIN_PROFILE
+): string {
+  const p = profile.sampleIdPrefix || "cust";
+  return [
+    "id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted",
+    `${p}_101,示例-高失败${profile.entityLabel}A,林晓峰,2026-W11,180000,12000,150,63,87,70`,
+    `${p}_102,示例-低${profile.adoptionRateLabel}Badcase${profile.entityLabel}B,陈思瑶,2026-W11,260000,4500,82,4,78,8`,
+    `${p}_103,示例-健康高产${profile.entityLabel}C,周明远,2026-W11,640000,210000,120,3,117,102`,
+    `${p}_104,示例-资源空耗${profile.entityLabel}D,赵婉清,2026-W11,720000,180,190,10,180,12`,
+  ].join("\n");
+}
+
+export const SAMPLE_CSV_TEMPLATE = buildSampleCsvTemplate();
 
 /**
  * 解析单行 RFC-4180 CSV（支持双引号包裹与字段内逗号）
@@ -98,8 +227,8 @@ function resolveHeaderIndex(headers: string[]): Record<CanonicalField, number> {
 }
 
 /**
- * 将本地运营导出的脱敏 CSV 数据导入 SQLite `api_usage_weekly` 表
- * 支持 `upsert`（按 ak_id + week_label 增量合并）或 `replace`（清空旧数据后导入）
+ * 将本地导出的脱敏 CSV 数据导入 SQLite `usage_metrics_weekly` 表
+ * 支持通用表头与旧版表头（ak_id/chars_used/video_views/bd_name 等）自动映射。
  */
 export function importUsageCsv(
   csvText: string,
@@ -118,57 +247,54 @@ export function importUsageCsv(
   const headers = parseCsvLine(lines[0]);
   const colIdx = resolveHeaderIndex(headers);
 
-  const requiredFields: CanonicalField[] = ["ak_id", "customer_name", "week_label"];
+  const requiredFields: CanonicalField[] = ["id", "name", "period"];
   const missing = requiredFields.filter((f) => colIdx[f] === -1);
   if (missing.length > 0) {
     throw new Error(
-      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 ak_id(客户ID)、customer_name(客户名)、week_label(周次)。`
+      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 id(客户/租户ID)、name(名称)、period(周期/周次)。`
     );
   }
 
   const warnings: string[] = [];
   const parsedRows: Array<{
-    ak_id: string;
-    customer_name: string;
-    bd_name: string;
-    week_label: string;
-    chars_used: number;
-    video_views: number;
-    tasks_submitted: number;
-    tasks_failed: number;
-    tasks_succeeded: number;
-    tasks_downloaded: number;
+    id: string;
+    name: string;
+    owner: string;
+    period: string;
+    usage: number;
+    outcome: number;
+    submitted: number;
+    failed: number;
+    succeeded: number;
+    adopted: number;
   }> = [];
 
   for (let i = 1; i < lines.length; i++) {
     const cols = parseCsvLine(lines[i]);
-    const akId = (cols[colIdx.ak_id] || "").trim();
-    const customerName = (cols[colIdx.customer_name] || "").trim();
-    const weekLabel = (cols[colIdx.week_label] || "").trim();
+    const entityId = (cols[colIdx.id] || "").trim();
+    const entityName = (cols[colIdx.name] || "").trim();
+    const period = (cols[colIdx.period] || "").trim();
 
-    if (!akId || !customerName || !weekLabel) {
+    if (!entityId || !entityName || !period) {
       warnings.push(`第 ${i + 1} 行缺少必填标识字段，已自动跳过`);
       continue;
     }
 
-    if (!parseIsoWeek(weekLabel)) {
+    if (!parseIsoWeek(period)) {
       warnings.push(
-        `第 ${i + 1} 行 (${akId}) 周次 "${weekLabel}" 非标准 ISO 周次格式（YYYY-Www），可能影响周环比与连续周计算`
+        `第 ${i + 1} 行 (${entityId}) 周期 "${period}" 非标准 ISO 周次格式（YYYY-Www），可能影响周环比与连续周计算`
       );
     }
 
-    const bdName =
-      colIdx.bd_name >= 0 && cols[colIdx.bd_name] ? cols[colIdx.bd_name].trim() : "未分配";
-    const charsUsed = colIdx.chars_used >= 0 ? parseNonNegInt(cols[colIdx.chars_used]) : 0;
-    const videoViews = colIdx.video_views >= 0 ? parseNonNegInt(cols[colIdx.video_views]) : 0;
+    const owner =
+      colIdx.owner >= 0 && cols[colIdx.owner] ? cols[colIdx.owner].trim() : "未分配";
+    const usage = colIdx.usage >= 0 ? parseNonNegInt(cols[colIdx.usage]) : 0;
+    const outcome = colIdx.outcome >= 0 ? parseNonNegInt(cols[colIdx.outcome]) : 0;
 
-    let failed = colIdx.tasks_failed >= 0 ? parseNonNegInt(cols[colIdx.tasks_failed]) : 0;
-    let submitted =
-      colIdx.tasks_submitted >= 0 ? parseNonNegInt(cols[colIdx.tasks_submitted]) : 0;
-    let succeeded =
-      colIdx.tasks_succeeded >= 0 ? parseNonNegInt(cols[colIdx.tasks_succeeded]) : 0;
-    const downloaded =
-      colIdx.tasks_downloaded >= 0 ? parseNonNegInt(cols[colIdx.tasks_downloaded]) : 0;
+    let failed = colIdx.failed >= 0 ? parseNonNegInt(cols[colIdx.failed]) : 0;
+    let submitted = colIdx.submitted >= 0 ? parseNonNegInt(cols[colIdx.submitted]) : 0;
+    let succeeded = colIdx.succeeded >= 0 ? parseNonNegInt(cols[colIdx.succeeded]) : 0;
+    const adopted = colIdx.adopted >= 0 ? parseNonNegInt(cols[colIdx.adopted]) : 0;
 
     // 自动补全与校验漏斗字段一致性
     if (submitted > 0 && succeeded === 0 && failed <= submitted) {
@@ -177,42 +303,42 @@ export function importUsageCsv(
       submitted = succeeded + failed;
     } else if (submitted > 0 && failed > submitted) {
       warnings.push(
-        `第 ${i + 1} 行 (${akId}/${weekLabel}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
+        `第 ${i + 1} 行 (${entityId}/${period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
       );
       failed = submitted;
       succeeded = 0;
     } else if (submitted > 0 && failed + succeeded > submitted) {
       const correctedSubmitted = failed + succeeded;
       warnings.push(
-        `第 ${i + 1} 行 (${akId}/${weekLabel}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已自动修正发起数为 ${correctedSubmitted}`
+        `第 ${i + 1} 行 (${entityId}/${period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已自动修正发起数为 ${correctedSubmitted}`
       );
       submitted = correctedSubmitted;
     }
 
-    let safeDownloaded = downloaded;
-    if (succeeded > 0 && downloaded > succeeded) {
-      safeDownloaded = succeeded;
+    let safeAdopted = adopted;
+    if (succeeded > 0 && adopted > succeeded) {
+      safeAdopted = succeeded;
       warnings.push(
-        `第 ${i + 1} 行 (${akId}/${weekLabel}) 下载数(${downloaded})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
+        `第 ${i + 1} 行 (${entityId}/${period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
       );
-    } else if (submitted > 0 && succeeded === 0 && downloaded > 0) {
-      safeDownloaded = 0;
+    } else if (submitted > 0 && succeeded === 0 && adopted > 0) {
+      safeAdopted = 0;
       warnings.push(
-        `第 ${i + 1} 行 (${akId}/${weekLabel}) 成功数为 0 但下载数为 ${downloaded}，已自动修正为 0`
+        `第 ${i + 1} 行 (${entityId}/${period}) 成功数为 0 但采纳/下载数为 ${adopted}，已自动修正为 0`
       );
     }
 
     parsedRows.push({
-      ak_id: akId,
-      customer_name: customerName,
-      bd_name: bdName,
-      week_label: weekLabel,
-      chars_used: charsUsed,
-      video_views: videoViews,
-      tasks_submitted: submitted,
-      tasks_failed: failed,
-      tasks_succeeded: succeeded,
-      tasks_downloaded: safeDownloaded,
+      id: entityId,
+      name: entityName,
+      owner,
+      period,
+      usage,
+      outcome,
+      submitted,
+      failed,
+      succeeded,
+      adopted: safeAdopted,
     });
   }
 
@@ -222,40 +348,40 @@ export function importUsageCsv(
 
   const db = getDb();
   const upsertStmt = db.prepare(`
-    INSERT INTO api_usage_weekly (
-      ak_id, customer_name, bd_name, week_label,
-      chars_used, video_views,
-      tasks_submitted, tasks_failed, tasks_succeeded, tasks_downloaded
+    INSERT INTO usage_metrics_weekly (
+      id, name, owner, period,
+      usage, outcome,
+      submitted, failed, succeeded, adopted
     )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ak_id, week_label) DO UPDATE SET
-      customer_name = excluded.customer_name,
-      bd_name = excluded.bd_name,
-      chars_used = excluded.chars_used,
-      video_views = excluded.video_views,
-      tasks_submitted = excluded.tasks_submitted,
-      tasks_failed = excluded.tasks_failed,
-      tasks_succeeded = excluded.tasks_succeeded,
-      tasks_downloaded = excluded.tasks_downloaded
+    ON CONFLICT(id, period) DO UPDATE SET
+      name = excluded.name,
+      owner = excluded.owner,
+      usage = excluded.usage,
+      outcome = excluded.outcome,
+      submitted = excluded.submitted,
+      failed = excluded.failed,
+      succeeded = excluded.succeeded,
+      adopted = excluded.adopted
   `);
 
   db.exec("BEGIN TRANSACTION;");
   try {
     if (mode === "replace") {
-      db.exec("DELETE FROM api_usage_weekly;");
+      db.exec("DELETE FROM usage_metrics_weekly;");
     }
     for (const r of parsedRows) {
       upsertStmt.run(
-        r.ak_id,
-        r.customer_name,
-        r.bd_name,
-        r.week_label,
-        r.chars_used,
-        r.video_views,
-        r.tasks_submitted,
-        r.tasks_failed,
-        r.tasks_succeeded,
-        r.tasks_downloaded
+        r.id,
+        r.name,
+        r.owner,
+        r.period,
+        r.usage,
+        r.outcome,
+        r.submitted,
+        r.failed,
+        r.succeeded,
+        r.adopted
       );
     }
     db.exec("COMMIT;");
@@ -264,13 +390,13 @@ export function importUsageCsv(
     throw err;
   }
 
-  const uniqueCustomers = new Set(parsedRows.map((r) => r.ak_id)).size;
-  const weeks = Array.from(new Set(parsedRows.map((r) => r.week_label))).sort();
+  const uniqueEntities = new Set(parsedRows.map((r) => r.id)).size;
+  const periods = Array.from(new Set(parsedRows.map((r) => r.period))).sort();
 
   return {
     importedRows: parsedRows.length,
-    uniqueCustomers,
-    weeks,
+    uniqueEntities,
+    periods,
     mode,
     warnings: warnings.slice(0, 10),
   };

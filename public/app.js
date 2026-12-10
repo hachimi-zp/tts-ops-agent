@@ -2,12 +2,12 @@ const state = {
   dashboard: null,
   activeTierFilter: "ALL",
   scriptsViewMode: "auto", // "auto" | "cards" | "llm"
+  selectedPresetId: "general_ai_api",
   pollingTimer: null,
 };
 
-const FEISHU_STORAGE_KEY = "tts_ops_feishu_webhook";
+const FEISHU_STORAGE_KEY = "ai_ops_feishu_webhook";
 
-// --- Helpers ---
 function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -62,11 +62,36 @@ function showToast(message, type = "info") {
   setTimeout(() => el.remove(), 3600);
 }
 
+function getDomain() {
+  return (
+    state.dashboard?.domainProfile || {
+      presetId: "general_ai_api",
+      presetName: "通用 AI API / LLM MaaS",
+      appTitle: "AI API 漏斗监测与算力成本治理控制台",
+      appSubtitle: "Router / Worker 解耦 · Tool Calling 按需查库 · 失败 & 低采纳 Badcase 雷达",
+      entityLabel: "客户",
+      idLabel: "ID",
+      ownerLabel: "负责人",
+      usageLabel: "算力/Token消耗",
+      usageUnit: "Tokens",
+      outcomeLabel: "有效业务产出",
+      outcomeUnit: "次",
+      submittedLabel: "发起请求",
+      failedLabel: "调用失败",
+      succeededLabel: "调用成功",
+      adoptedLabel: "结果采纳",
+      adoptionRateLabel: "采纳率",
+      sampleIdPrefix: "cust",
+    }
+  );
+}
+
 function getTierBadge(tier) {
+  const d = getDomain();
   const map = {
     建议关停: ["badge-shutdown", "🔴 建议关停"],
     高失败预警: ["badge-highfail", "💥 高失败预警"],
-    低下载预警: ["badge-lowdl", "🔍 低下载预警"],
+    低采纳预警: ["badge-lowdl", `🔍 低${d.adoptionRateLabel}预警`],
     空耗预警: ["badge-warning", "🟠 空耗预警"],
     干预复测观察: ["badge-intervention", "🩺 干预复测观察"],
     宽限期观察: ["badge-grace", "🟣 宽限期观察"],
@@ -90,7 +115,7 @@ function getTaskStatusBadge(status) {
 }
 
 function renderSimpleMarkdown(md) {
-  if (!md) return '<div class="empty-state">暂无周报内容，请点击左侧【立即执行周度巡检】。</div>';
+  if (!md) return '<div class="empty-state">暂无周报内容，请点击左侧【立即执行周期巡检】。</div>';
   const lines = md.split("\n");
   let html = "";
   let inList = false;
@@ -122,23 +147,27 @@ function renderSimpleMarkdown(md) {
     }
 
     if (line.startsWith("|") && line.endsWith("|")) {
-      if (inList) {
-        html += "</ul>";
-        inList = false;
+      if (/^\|[\s:-]+\|$/.test(line.replace(/\|/g, "|"))) {
+        continue;
       }
       const cells = line
         .slice(1, -1)
         .split("|")
         .map((c) => c.trim());
-      if (cells.every((c) => /^:?-+:?$/.test(c))) {
-        continue;
-      }
       if (!inTable) {
-        html += "<table><thead><tr>" + cells.map((c) => `<th>${formatInline(c)}</th>`).join("") + "</tr></thead><tbody>";
+        if (inList) {
+          html += "</ul>";
+          inList = false;
+        }
+        html += "<table><thead><tr>";
+        html += cells.map((c) => `<th>${formatInline(c)}</th>`).join("");
+        html += "</tr></thead><tbody>";
         inTable = true;
         tableHeaderDone = true;
       } else if (tableHeaderDone) {
-        html += "<tr>" + cells.map((c) => `<td>${formatInline(c)}</td>`).join("") + "</tr>";
+        html += "<tr>";
+        html += cells.map((c) => `<td>${formatInline(c)}</td>`).join("");
+        html += "</tr>";
       }
       continue;
     }
@@ -158,12 +187,23 @@ function renderSimpleMarkdown(md) {
     } else if (line.startsWith("# ")) {
       closeOpenBlocks();
       html += `<h1>${formatInline(line.slice(2))}</h1>`;
-    } else if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
+    } else if (/^[-*]\s+/.test(line)) {
       if (!inList) {
         html += "<ul>";
         inList = true;
       }
-      html += `<li>${formatInline(line.replace(/^([-*]|\d+\.)\s+/, ""))}</li>`;
+      html += `<li>${formatInline(line.replace(/^[-*]\s+/, ""))}</li>`;
+    } else if (/^\d+\.\s+/.test(line)) {
+      if (!inList) {
+        html += "<ul>";
+        inList = true;
+      }
+      html += `<li>${formatInline(line)}</li>`;
+    } else if (line.startsWith("> ")) {
+      closeOpenBlocks();
+      html += `<p style="color:#64748b;border-left:3px solid #cbd5e1;padding-left:10px;">${formatInline(
+        line.slice(2)
+      )}</p>`;
     } else {
       closeOpenBlocks();
       html += `<p>${formatInline(line)}</p>`;
@@ -173,68 +213,101 @@ function renderSimpleMarkdown(md) {
   return html;
 }
 
-// --- Render Dashboard ---
+function applyDomainProfileToUi(domain) {
+  document.title = domain.appTitle;
+  document.getElementById("appTitleHeading").textContent = domain.appTitle;
+  document.getElementById("appSubtitleText").textContent = domain.appSubtitle;
+  document.getElementById("domainConfigBtn").textContent = `🌐 ${domain.presetName}`;
+
+  document.getElementById("kpiUsageLabel").textContent = `本期总${domain.usageLabel} & 巡检${domain.entityLabel}`;
+  document.getElementById("kpiFailLabel").textContent = `全局${domain.failedLabel}率（硬失败雷达）`;
+  document.getElementById("kpiAdoptLabel").textContent = `${domain.succeededLabel}→${domain.adoptedLabel}转化率（Badcase 雷达）`;
+
+  document.getElementById("thEntityCol").textContent = `${domain.entityLabel}名 / ${domain.idLabel}`;
+  document.getElementById("thOwnerCol").textContent = domain.ownerLabel;
+  document.getElementById("thFailCol").textContent = `失败率 (${domain.failedLabel}/${domain.submittedLabel})`;
+  document.getElementById("thAdoptCol").textContent = `${domain.adoptionRateLabel} (${domain.adoptedLabel}/${domain.succeededLabel})`;
+  document.getElementById("thUsageCol").textContent = `${domain.usageLabel} / ${domain.outcomeLabel}`;
+
+  document.getElementById("filterLowAdoptPill").textContent = `🔍 低${domain.adoptionRateLabel}预警`;
+  document.getElementById("scriptsModeCardsBtn").textContent = `📋 按${domain.ownerLabel}分组卡片`;
+
+  const chipBadcase = document.getElementById("chipBadcase");
+  chipBadcase.textContent = `查高失败/低${domain.adoptionRateLabel} Badcase`;
+  chipBadcase.dataset.prompt = `哪些${domain.entityLabel}${domain.adoptionRateLabel}低或失败率高？`;
+
+  const chipOwner = document.getElementById("chipOwner");
+  chipOwner.textContent = `哪个${domain.ownerLabel}空耗最严重？`;
+  chipOwner.dataset.prompt = `本期哪个${domain.ownerLabel}名下空耗最严重？`;
+
+  document.getElementById("lblRuleHighBurn").textContent = `空耗${domain.usageLabel}下限（usage >）`;
+  document.getElementById("lblRuleLowOutcome").textContent = `空耗${domain.outcomeLabel}上限（outcome <）`;
+  document.getElementById("lblRuleLowAdoptPct").textContent = `低${domain.adoptionRateLabel} Badcase 阈值（${domain.adoptionRateLabel} < %）`;
+}
+
+// --- Rendering ---
 function renderDashboard(data) {
   state.dashboard = data;
+  const d = getDomain();
+  applyDomainProfileToUi(d);
 
-  // Header
-  document.getElementById("weekPill").textContent = `当前周次：${data.weekLabel}`;
+  document.getElementById("weekPill").textContent = `当前周期：${data.periodLabel}`;
   document.getElementById("enginePill").textContent =
     data.system.llmMode === "live"
       ? `LLM 在线：${data.system.model}`
       : `本地演示引擎 (${data.system.model})`;
 
-  // KPI Cards
   const kpi = data.kpi;
-  document.getElementById("kpiTotalChars").textContent = fmtWan(kpi.totalCharsUsed);
-  document.getElementById("kpiTotalCustomers").textContent =
-    `覆盖 ${kpi.totalCustomers} 家客户 · 总分发 ${fmtWan(kpi.totalVideoViews)} · 健康/潜力 ${kpi.healthyCount + kpi.potentialCount} 家`;
+  document.getElementById("kpiTotalUsage").textContent = `${fmtWan(kpi.totalUsage)} ${d.usageUnit}`;
+  document.getElementById("kpiTotalEntities").textContent =
+    `覆盖 ${kpi.totalEntities} 个${d.entityLabel} · 总${d.outcomeLabel} ${fmtWan(kpi.totalOutcome)} · 健康/潜力 ${kpi.healthyCount + kpi.potentialCount} 个`;
 
   document.getElementById("kpiFailureRate").textContent = `${kpi.overallFailureRate}%`;
   document.getElementById("kpiFailureSub").textContent =
-    `失败 ${fmtNum(kpi.totalTasksFailed)} / 发起 ${fmtNum(kpi.totalTasksSubmitted)} 次 · 高失败预警 ${kpi.highFailCount} 家`;
+    `${d.failedLabel} ${fmtNum(kpi.totalFailed)} / ${d.submittedLabel} ${fmtNum(kpi.totalSubmitted)} 次 · 高失败预警 ${kpi.highFailCount} 个`;
 
-  document.getElementById("kpiDownloadRate").textContent = `${kpi.overallDownloadRate}%`;
-  document.getElementById("kpiDownloadSub").textContent =
-    `下载 ${fmtNum(kpi.totalTasksDownloaded)} / 成功 ${fmtNum(kpi.totalTasksSucceeded)} 次 · 低下载预警 ${kpi.lowDownloadCount} 家`;
+  document.getElementById("kpiAdoptionRate").textContent = `${kpi.overallAdoptionRate}%`;
+  document.getElementById("kpiAdoptionSub").textContent =
+    `${d.adoptedLabel} ${fmtNum(kpi.totalAdopted)} / ${d.succeededLabel} ${fmtNum(kpi.totalSucceeded)} 次 · 低${d.adoptionRateLabel}预警 ${kpi.lowAdoptionCount} 个`;
 
-  document.getElementById("kpiShutdownCount").textContent = `${kpi.shutdownCount} / ${kpi.warningCount} 家`;
+  document.getElementById("kpiShutdownCount").textContent = `${kpi.shutdownCount} / ${kpi.warningCount} 个`;
   document.getElementById("kpiGraceSub").textContent =
-    `空耗占 ${kpi.wasteRatio}% · 宽限 ${kpi.graceCount} 家 · 干预复测 ${kpi.interventionCount} 家`;
+    `空耗占 ${kpi.wasteRatio}% · 宽限 ${kpi.graceCount} 个 · 干预复测 ${kpi.interventionCount} 个`;
 
-  renderCustomerTable();
+  renderEntityTable();
   renderWeeklyReport();
-  renderBdScripts();
+  renderOwnerScripts();
   renderTasksTable();
   renderMemoriesList();
 }
 
-function renderCustomerTable() {
-  const tbody = document.getElementById("customerTableBody");
+function renderEntityTable() {
+  const tbody = document.getElementById("entityTableBody");
+  const d = getDomain();
   const list = (state.dashboard?.evaluations || []).filter((item) =>
     state.activeTierFilter === "ALL" ? true : item.effective_tier === state.activeTierFilter
   );
 
   if (list.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">当前筛选条件下暂无客户数据</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">当前筛选条件下暂无${escapeHtml(d.entityLabel)}数据</td></tr>`;
     return;
   }
 
   const rules = state.dashboard?.ruleThresholds || {
     minSubmittedForFailureRate: 10,
     highFailureRatePct: 25,
-    minSucceededForDownloadRate: 10,
-    lowDownloadRatePct: 25,
+    minSucceededForAdoptionRate: 10,
+    lowAdoptionRatePct: 25,
   };
 
   tbody.innerHTML = list
     .map((c) => {
       const failBad =
-        c.latest_tasks_submitted >= rules.minSubmittedForFailureRate &&
+        c.latest_submitted >= rules.minSubmittedForFailureRate &&
         c.failure_rate >= rules.highFailureRatePct;
-      const dlBad =
-        c.latest_tasks_succeeded >= rules.minSucceededForDownloadRate &&
-        c.download_rate < rules.lowDownloadRatePct;
+      const adoptBad =
+        c.latest_succeeded >= rules.minSucceededForAdoptionRate &&
+        c.adoption_rate < rules.lowAdoptionRatePct;
       const secondaryNotes = Array.isArray(c.secondary_risk_notes) ? c.secondary_risk_notes : [];
       const secondaryPill =
         secondaryNotes.length > 0
@@ -243,27 +316,27 @@ function renderCustomerTable() {
       return `
       <tr>
         <td>
-          <div class="customer-name">${escapeHtml(c.customer_name)}</div>
-          <span class="ak-code">${escapeHtml(c.ak_id)}</span>
+          <div class="customer-name">${escapeHtml(c.name)}</div>
+          <span class="ak-code">${escapeHtml(c.id)}</span>
         </td>
-        <td>${escapeHtml(c.bd_name)}</td>
+        <td>${escapeHtml(c.owner)}</td>
         <td class="num">
           <div class="metric-main ${failBad ? "metric-bad" : ""}">
             ${c.failure_rate}%${fmtDeltaTag(c.failure_rate_delta, true)}
           </div>
-          <div class="metric-sub">${fmtNum(c.latest_tasks_failed)} / ${fmtNum(c.latest_tasks_submitted)}</div>
+          <div class="metric-sub">${fmtNum(c.latest_failed)} / ${fmtNum(c.latest_submitted)}</div>
         </td>
         <td class="num">
-          <div class="metric-main ${dlBad ? "metric-warn" : c.download_rate >= 65 ? "metric-good" : ""}">
-            ${c.download_rate}%${fmtDeltaTag(c.download_rate_delta, false)}
+          <div class="metric-main ${adoptBad ? "metric-warn" : c.adoption_rate >= 65 ? "metric-good" : ""}">
+            ${c.adoption_rate}%${fmtDeltaTag(c.adoption_rate_delta, false)}
           </div>
-          <div class="metric-sub">${fmtNum(c.latest_tasks_downloaded)} / ${fmtNum(c.latest_tasks_succeeded)}</div>
+          <div class="metric-sub">${fmtNum(c.latest_adopted)} / ${fmtNum(c.latest_succeeded)}</div>
         </td>
         <td class="num">
-          <div class="metric-main">${fmtWan(c.latest_chars_used)}</div>
-          <div class="metric-sub">分发 ${fmtWan(c.latest_video_views)}</div>
+          <div class="metric-main">${fmtWan(c.latest_usage)}</div>
+          <div class="metric-sub">${escapeHtml(d.outcomeLabel)} ${fmtWan(c.latest_outcome)}</div>
         </td>
-        <td class="center">${c.consecutive_anomaly_weeks > 0 ? `${c.consecutive_anomaly_weeks} 周` : "-"}</td>
+        <td class="center">${c.consecutive_anomaly_periods > 0 ? `${c.consecutive_anomaly_periods} 期` : "-"}</td>
         <td>${getTierBadge(c.effective_tier)}${secondaryPill}</td>
         <td>${escapeHtml(c.recommended_action)}</td>
       </tr>
@@ -279,7 +352,7 @@ function renderWeeklyReport() {
 
   if (!latest) {
     metaEl.textContent = "尚未生成巡检周报";
-    contentEl.innerHTML = '<div class="empty-state">点击左侧【立即执行周度巡检】即可自动生成最新报告。</div>';
+    contentEl.innerHTML = '<div class="empty-state">点击左侧【立即执行周期巡检】即可自动生成最新报告。</div>';
     return;
   }
 
@@ -287,16 +360,17 @@ function renderWeeklyReport() {
   contentEl.innerHTML = renderSimpleMarkdown(latest.healthReportMarkdown);
 }
 
-function renderBdScripts() {
-  const container = document.getElementById("bdScriptsContainer");
-  const mdView = document.getElementById("bdScriptsMarkdownView");
+function renderOwnerScripts() {
+  const container = document.getElementById("ownerScriptsContainer");
+  const mdView = document.getElementById("ownerScriptsMarkdownView");
   const metaEl = document.getElementById("scriptsMetaInfo");
   const cardsBtn = document.getElementById("scriptsModeCardsBtn");
   const llmBtn = document.getElementById("scriptsModeLlmBtn");
+  const d = getDomain();
 
-  const cards = state.dashboard?.bdScriptCards || [];
+  const cards = state.dashboard?.ownerScriptCards || [];
   const latest = state.dashboard?.latestInspection || null;
-  const hasLiveLlmScripts = Boolean(latest && latest.llmMode === "live" && latest.bdScriptsMarkdown);
+  const hasLiveLlmScripts = Boolean(latest && latest.llmMode === "live" && latest.ownerScriptsMarkdown);
 
   const effectiveMode =
     state.scriptsViewMode === "auto"
@@ -320,9 +394,9 @@ function renderBdScripts() {
   if (effectiveMode === "llm") {
     container.classList.add("hidden");
     mdView.classList.remove("hidden");
-    mdView.innerHTML = latest?.bdScriptsMarkdown
-      ? renderSimpleMarkdown(latest.bdScriptsMarkdown)
-      : '<div class="empty-state">暂无 LLM 生成话术，请先点击【立即执行周度巡检】。</div>';
+    mdView.innerHTML = latest?.ownerScriptsMarkdown
+      ? renderSimpleMarkdown(latest.ownerScriptsMarkdown)
+      : '<div class="empty-state">暂无 LLM 生成话术，请先点击【立即执行周期巡检】。</div>';
     return;
   }
 
@@ -330,7 +404,7 @@ function renderBdScripts() {
   container.classList.remove("hidden");
 
   if (cards.length === 0) {
-    container.innerHTML = '<div class="empty-state">🎉 本周暂无漏斗或算力异常客户，无需 BD 沟通。</div>';
+    container.innerHTML = `<div class="empty-state">🎉 本期暂无异常${escapeHtml(d.entityLabel)}，无需介入沟通。</div>`;
     return;
   }
 
@@ -339,7 +413,7 @@ function renderBdScripts() {
       (card, index) => `
       <article class="bd-card">
         <div class="bd-card-header">
-          <div class="bd-card-title">👤 对接 BD：${escapeHtml(card.bd_name)}（涉及 ${card.items.length} 家异常客户）</div>
+          <div class="bd-card-title">👤 ${escapeHtml(d.ownerLabel)}：${escapeHtml(card.owner)}（涉及 ${card.items.length} 个异常${escapeHtml(d.entityLabel)}）</div>
           <button class="btn btn-primary btn-sm copy-bd-btn" data-index="${index}" type="button">
             📋 一键复制话术
           </button>
@@ -348,10 +422,10 @@ function renderBdScripts() {
           <table class="data-table data-table-compact">
             <thead>
               <tr>
-                <th>客户名 / AK</th>
+                <th>${escapeHtml(d.entityLabel)}名 / ${escapeHtml(d.idLabel)}</th>
                 <th class="num">失败率</th>
-                <th class="num">下载率</th>
-                <th class="num">消耗 / 分发</th>
+                <th class="num">${escapeHtml(d.adoptionRateLabel)}</th>
+                <th class="num">${escapeHtml(d.usageLabel)} / ${escapeHtml(d.outcomeLabel)}</th>
                 <th>当前状态</th>
               </tr>
             </thead>
@@ -360,10 +434,10 @@ function renderBdScripts() {
                 .map(
                   (c) => `
                 <tr>
-                  <td><strong>${escapeHtml(c.customer_name)}</strong> <span class="ak-code">${escapeHtml(c.ak_id)}</span></td>
-                  <td class="num">${c.failure_rate}% (${c.latest_tasks_failed}/${c.latest_tasks_submitted})</td>
-                  <td class="num">${c.download_rate}% (${c.latest_tasks_downloaded}/${c.latest_tasks_succeeded})</td>
-                  <td class="num">${fmtWan(c.latest_chars_used)} / ${fmtWan(c.latest_video_views)}</td>
+                  <td><strong>${escapeHtml(c.name)}</strong> <span class="ak-code">${escapeHtml(c.id)}</span></td>
+                  <td class="num">${c.failure_rate}% (${c.latest_failed}/${c.latest_submitted})</td>
+                  <td class="num">${c.adoption_rate}% (${c.latest_adopted}/${c.latest_succeeded})</td>
+                  <td class="num">${fmtWan(c.latest_usage)} / ${fmtWan(c.latest_outcome)}</td>
                   <td>${getTierBadge(c.effective_tier)}</td>
                 </tr>
               `
@@ -383,7 +457,7 @@ function renderBdScripts() {
       const idx = Number(btn.dataset.index);
       const card = cards[idx];
       if (!card) return;
-      await copyTextToClipboard(card.scriptText, `已复制发给 ${card.bd_name} 的沟通话术！`);
+      await copyTextToClipboard(card.scriptText, `已复制发给 ${card.owner} 的沟通话术！`);
     });
   });
 }
@@ -432,8 +506,8 @@ function renderMemoriesList() {
       <div class="memory-item ${isIntervention ? "memory-item-intervention" : ""}">
         <div>
           <div class="memory-item-title">
-            <span>#${m.id} ${escapeHtml(m.customer_name)}</span>
-            <span class="ak-code">${escapeHtml(m.ak_id)}</span>
+            <span>#${m.id} ${escapeHtml(m.target_name)}</span>
+            <span class="ak-code">${escapeHtml(m.target_id)}</span>
             ${typeBadge}
             <span class="badge ${m.status_label === "生效中" ? "badge-completed" : "badge-warning"}">${escapeHtml(m.status_label)}</span>
             <span class="badge badge-normal">截止 ${escapeHtml(m.valid_until)}</span>
@@ -509,18 +583,18 @@ async function triggerInspection() {
     appendChatMessage("agent", `📨 [Router 秒级受理] ${data.ack.message}`);
     showToast(`工单 ${data.ack.taskId} 已派发至 Worker`, "success");
 
-    const done = await pollUntilTaskComplete(data.ack.taskId, "周度巡检完成，报告已更新！");
+    const done = await pollUntilTaskComplete(data.ack.taskId, "周期巡检完成，报告已更新！");
     if (done?.status === "completed") {
       appendChatMessage(
         "agent",
-        `✅ [Worker 执行完毕] 工单 ${done.id} 已完成！右侧【漏斗与客户分级明细】【最新全链路周报】和【排查/挽留话术】已自动刷新。`
+        `✅ [Worker 执行完毕] 工单 ${done.id} 已完成！右侧【漏斗与分级明细】【最新全链路周报】和【排查/挽留话术】已自动刷新。`
       );
     }
   } catch (err) {
     showToast(err.message, "error");
   } finally {
     btn.disabled = false;
-    btn.textContent = "▶ 立即执行周度巡检";
+    btn.textContent = "▶ 立即执行周期巡检";
   }
 }
 
@@ -550,7 +624,7 @@ async function sendChatMessage(message) {
     appendChatMessage("agent", `${data.reply}${toolTraceLine}`);
 
     if (data.intent === "add_memory" || data.intent === "delete_memory" || data.intent === "purge_expired_memory") {
-      showToast("业务记忆库已更新，正在刷新客户分级...", "success");
+      showToast("业务记忆库已更新，正在刷新分级...", "success");
       await fetchDashboard();
     } else if (data.intent === "trigger_inspection" && data.taskAck?.taskId) {
       await pollUntilTaskComplete(data.taskAck.taskId, "巡检完成，报告已更新！");
@@ -569,7 +643,7 @@ async function deleteMemoryRule(id) {
       throw new Error(data.error || "删除失败");
     }
     showToast(data.message, "success");
-    appendChatMessage("agent", `🗑️ 已手动删除记忆规则 #${id}，客户分级表已实时重算。`);
+    appendChatMessage("agent", `🗑️ 已手动删除记忆规则 #${id}，分级表已实时重算。`);
     await fetchDashboard();
   } catch (err) {
     showToast(err.message, "error");
@@ -602,7 +676,7 @@ async function runWatchdogDemo() {
 }
 
 async function resetSeedData() {
-  if (!window.confirm("确定要重置为内置的 19 家仿真演示数据集吗？当前导入的自定义 CSV 数据将被覆盖。")) {
+  if (!window.confirm("确定要重置为内置的 19 个仿真演示数据集吗？当前导入的自定义 CSV 数据将被覆盖。")) {
     return;
   }
   const btn = document.getElementById("resetSeedBtn");
@@ -614,6 +688,124 @@ async function resetSeedData() {
     appendChatMessage("agent", `🔄 ${data.message}`);
     if (data.ack?.taskId) {
       await pollUntilTaskComplete(data.ack.taskId, "演示数据已重置并完成重新巡检！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Domain Scenario Modal ---
+function fillDomainForm(profile) {
+  state.selectedPresetId = profile.presetId || "custom";
+  document.getElementById("domAppTitle").value = profile.appTitle || "";
+  document.getElementById("domPresetName").value = profile.presetName || "";
+  document.getElementById("domEntityLabel").value = profile.entityLabel || "";
+  document.getElementById("domIdLabel").value = profile.idLabel || "";
+  document.getElementById("domOwnerLabel").value = profile.ownerLabel || "";
+  document.getElementById("domUsageLabel").value = profile.usageLabel || "";
+  document.getElementById("domUsageUnit").value = profile.usageUnit || "";
+  document.getElementById("domOutcomeLabel").value = profile.outcomeLabel || "";
+  document.getElementById("domOutcomeUnit").value = profile.outcomeUnit || "";
+  document.getElementById("domAdoptedLabel").value = profile.adoptedLabel || "";
+  document.getElementById("domAdoptionRateLabel").value = profile.adoptionRateLabel || "";
+  document.getElementById("domSubmittedLabel").value = profile.submittedLabel || "";
+
+  document.querySelectorAll(".preset-card").forEach((card) => {
+    card.classList.toggle("active", card.dataset.preset === state.selectedPresetId);
+  });
+}
+
+function openDomainModal() {
+  const presets = state.dashboard?.domainPresets || [];
+  const current = getDomain();
+  const container = document.getElementById("domainPresetCards");
+
+  container.innerHTML = presets
+    .map(
+      (p) => `
+      <button type="button" class="preset-card ${p.presetId === current.presetId ? "active" : ""}" data-preset="${escapeHtml(p.presetId)}">
+        <div class="preset-card-title">${escapeHtml(p.profile.presetName)}</div>
+        <div class="preset-card-desc">${escapeHtml(p.description)}</div>
+      </button>
+    `
+    )
+    .join("");
+
+  container.querySelectorAll(".preset-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      const target = presets.find((p) => p.presetId === card.dataset.preset);
+      if (target) {
+        fillDomainForm(target.profile);
+      }
+    });
+  });
+
+  fillDomainForm(current);
+  document.getElementById("domainApplyThresholdsCheck").checked = false;
+  document.getElementById("domainModal").classList.remove("hidden");
+}
+
+function closeDomainModal() {
+  document.getElementById("domainModal").classList.add("hidden");
+}
+
+async function saveDomainProfile() {
+  const payload = {
+    presetId: state.selectedPresetId,
+    applyRecommendedThresholds: document.getElementById("domainApplyThresholdsCheck").checked,
+    appTitle: document.getElementById("domAppTitle").value.trim(),
+    presetName: document.getElementById("domPresetName").value.trim(),
+    entityLabel: document.getElementById("domEntityLabel").value.trim(),
+    idLabel: document.getElementById("domIdLabel").value.trim(),
+    ownerLabel: document.getElementById("domOwnerLabel").value.trim(),
+    usageLabel: document.getElementById("domUsageLabel").value.trim(),
+    usageUnit: document.getElementById("domUsageUnit").value.trim(),
+    outcomeLabel: document.getElementById("domOutcomeLabel").value.trim(),
+    outcomeUnit: document.getElementById("domOutcomeUnit").value.trim(),
+    adoptedLabel: document.getElementById("domAdoptedLabel").value.trim(),
+    adoptionRateLabel: document.getElementById("domAdoptionRateLabel").value.trim(),
+    submittedLabel: document.getElementById("domSubmittedLabel").value.trim(),
+  };
+
+  const btn = document.getElementById("domainSaveBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/domain", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "保存业务场景失败");
+    closeDomainModal();
+    appendChatMessage("agent", `🌐 ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "业务场景与术语已更新，报告已重新生成！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function resetDomainToDefault() {
+  const btn = document.getElementById("domainResetBtn");
+  btn.disabled = true;
+  try {
+    const resp = await fetch("/api/domain/reset", { method: "POST" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "重置场景失败");
+    closeDomainModal();
+    appendChatMessage("agent", `🌐 ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "已恢复默认通用场景！");
     } else {
       await fetchDashboard();
     }
@@ -711,17 +903,17 @@ async function copyTextToClipboard(text, successMsg) {
 function openRulesModal() {
   const r = state.dashboard?.ruleThresholds;
   if (r) {
-    document.getElementById("ruleHighBurnChars").value = r.highBurnCharsThreshold;
-    document.getElementById("ruleLowViews").value = r.lowViewThreshold;
-    document.getElementById("ruleShutdownWeeks").value = r.shutdownConsecutiveWeeks;
+    document.getElementById("ruleHighBurnUsage").value = r.highBurnUsageThreshold;
+    document.getElementById("ruleLowOutcome").value = r.lowOutcomeThreshold;
+    document.getElementById("ruleShutdownPeriods").value = r.shutdownConsecutivePeriods;
     document.getElementById("ruleHighFailPct").value = r.highFailureRatePct;
     document.getElementById("ruleMinSubmitted").value = r.minSubmittedForFailureRate;
-    document.getElementById("ruleLowDlPct").value = r.lowDownloadRatePct;
-    document.getElementById("ruleMinSucceeded").value = r.minSucceededForDownloadRate;
-    document.getElementById("ruleHealthyChars").value = r.healthyCharsThreshold;
-    document.getElementById("ruleHealthyViews").value = r.healthyViewsThreshold;
-    document.getElementById("rulePotentialMaxChars").value = r.potentialMaxCharsThreshold;
-    document.getElementById("rulePotentialViews").value = r.potentialViewsThreshold;
+    document.getElementById("ruleLowAdoptPct").value = r.lowAdoptionRatePct;
+    document.getElementById("ruleMinSucceeded").value = r.minSucceededForAdoptionRate;
+    document.getElementById("ruleHealthyUsage").value = r.healthyUsageThreshold;
+    document.getElementById("ruleHealthyOutcome").value = r.healthyOutcomeThreshold;
+    document.getElementById("rulePotentialMaxUsage").value = r.potentialMaxUsageThreshold;
+    document.getElementById("rulePotentialOutcome").value = r.potentialOutcomeThreshold;
   }
   document.getElementById("rulesModal").classList.remove("hidden");
 }
@@ -732,17 +924,17 @@ function closeRulesModal() {
 
 async function saveRuleThresholds() {
   const payload = {
-    highBurnCharsThreshold: Number(document.getElementById("ruleHighBurnChars").value),
-    lowViewThreshold: Number(document.getElementById("ruleLowViews").value),
-    shutdownConsecutiveWeeks: Number(document.getElementById("ruleShutdownWeeks").value),
+    highBurnUsageThreshold: Number(document.getElementById("ruleHighBurnUsage").value),
+    lowOutcomeThreshold: Number(document.getElementById("ruleLowOutcome").value),
+    shutdownConsecutivePeriods: Number(document.getElementById("ruleShutdownPeriods").value),
     highFailureRatePct: Number(document.getElementById("ruleHighFailPct").value),
     minSubmittedForFailureRate: Number(document.getElementById("ruleMinSubmitted").value),
-    lowDownloadRatePct: Number(document.getElementById("ruleLowDlPct").value),
-    minSucceededForDownloadRate: Number(document.getElementById("ruleMinSucceeded").value),
-    healthyCharsThreshold: Number(document.getElementById("ruleHealthyChars").value),
-    healthyViewsThreshold: Number(document.getElementById("ruleHealthyViews").value),
-    potentialMaxCharsThreshold: Number(document.getElementById("rulePotentialMaxChars").value),
-    potentialViewsThreshold: Number(document.getElementById("rulePotentialViews").value),
+    lowAdoptionRatePct: Number(document.getElementById("ruleLowAdoptPct").value),
+    minSucceededForAdoptionRate: Number(document.getElementById("ruleMinSucceeded").value),
+    healthyUsageThreshold: Number(document.getElementById("ruleHealthyUsage").value),
+    healthyOutcomeThreshold: Number(document.getElementById("ruleHealthyOutcome").value),
+    potentialMaxUsageThreshold: Number(document.getElementById("rulePotentialMaxUsage").value),
+    potentialOutcomeThreshold: Number(document.getElementById("rulePotentialOutcome").value),
   };
 
   const btn = document.getElementById("rulesSaveBtn");
@@ -914,7 +1106,6 @@ function renderFeishuQuickActionSimulator(cardPayload) {
 
 // --- Init & Event Wiring ---
 function initEvents() {
-  // Tabs
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
@@ -924,21 +1115,19 @@ function initEvents() {
     });
   });
 
-  // Tier filters
   document.querySelectorAll(".filter-pill").forEach((pill) => {
+    if (!pill.dataset.tier) return;
     pill.addEventListener("click", () => {
-      document.querySelectorAll(".filter-pill").forEach((p) => p.classList.remove("active"));
+      document.querySelectorAll("#tierFilterBar .filter-pill").forEach((p) => p.classList.remove("active"));
       pill.classList.add("active");
       state.activeTierFilter = pill.dataset.tier;
-      renderCustomerTable();
+      renderEntityTable();
     });
   });
 
-  // Inspect & Reset Buttons
   document.getElementById("runInspectBtn").addEventListener("click", () => void triggerInspection());
   document.getElementById("resetSeedBtn").addEventListener("click", () => void resetSeedData());
 
-  // Chat Form & Quick Chips
   document.getElementById("chatForm").addEventListener("submit", (e) => {
     e.preventDefault();
     const val = document.getElementById("chatInput").value;
@@ -952,32 +1141,39 @@ function initEvents() {
     });
   });
 
-  // Copy Report Markdown
   document.getElementById("copyReportBtn").addEventListener("click", () => {
     const md = state.dashboard?.latestInspection?.healthReportMarkdown || "";
     if (!md) {
       showToast("暂无可复制的周报内容", "error");
       return;
     }
-    void copyTextToClipboard(md, "已复制完整周度报告 Markdown！");
+    void copyTextToClipboard(md, "已复制完整周期报告 Markdown！");
   });
 
-  // BD Scripts View Switcher & Copy All Markdown
   document.getElementById("scriptsModeCardsBtn").addEventListener("click", () => {
     state.scriptsViewMode = "cards";
-    renderBdScripts();
+    renderOwnerScripts();
   });
   document.getElementById("scriptsModeLlmBtn").addEventListener("click", () => {
     state.scriptsViewMode = "llm";
-    renderBdScripts();
+    renderOwnerScripts();
   });
   document.getElementById("copyAllScriptsBtn").addEventListener("click", () => {
-    const md = state.dashboard?.latestInspection?.bdScriptsMarkdown || "";
+    const md = state.dashboard?.latestInspection?.ownerScriptsMarkdown || "";
     if (!md) {
       showToast("暂无可复制的完整话术内容", "error");
       return;
     }
     void copyTextToClipboard(md, "已复制完整排查/挽留话术 Markdown！");
+  });
+
+  // Domain Modal Controls
+  document.getElementById("domainConfigBtn").addEventListener("click", openDomainModal);
+  document.getElementById("domainModalClose").addEventListener("click", closeDomainModal);
+  document.getElementById("domainSaveBtn").addEventListener("click", () => void saveDomainProfile());
+  document.getElementById("domainResetBtn").addEventListener("click", () => void resetDomainToDefault());
+  document.getElementById("domainModal").addEventListener("click", (e) => {
+    if (e.target.id === "domainModal") closeDomainModal();
   });
 
   // Rules Modal Controls
@@ -989,7 +1185,6 @@ function initEvents() {
     if (e.target.id === "rulesModal") closeRulesModal();
   });
 
-  // Bottom Status Controls
   document.getElementById("refreshBtn").addEventListener("click", async () => {
     await fetchDashboard();
     showToast("控制台数据已刷新", "success");
@@ -1043,8 +1238,4 @@ function initEvents() {
 document.addEventListener("DOMContentLoaded", async () => {
   initEvents();
   await fetchDashboard();
-  // 每 10 秒轻刷新一次后台任务状态
-  state.pollingTimer = setInterval(() => {
-    void fetchDashboard();
-  }, 10000);
 });

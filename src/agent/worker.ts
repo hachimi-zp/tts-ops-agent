@@ -1,23 +1,26 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getDb } from "../db/index.js";
-import { evaluateCustomers } from "../rules/healthClassifier.js";
+import { evaluateEntities } from "../rules/healthClassifier.js";
+import { getDomainProfile } from "../rules/domainProfileService.js";
 import { getRuleThresholds } from "../rules/ruleConfigService.js";
 import { generateInspectionReports, type GeneratedReports } from "../llm/client.js";
 import type {
-  CustomerEvaluation,
+  DomainProfile,
   EffectiveTier,
+  EntityEvaluation,
   InspectionResult,
   MemoryRuleRow,
+  RuleThresholds,
   TaskRow,
   UsageRow,
 } from "../types.js";
 import type { OpsRouter } from "./router.js";
 
 export type ReportGeneratorFn = (
-  weekLabel: string,
-  evaluations: CustomerEvaluation[],
-  options?: { signal?: AbortSignal; thresholds?: ReturnType<typeof getRuleThresholds> }
+  periodLabel: string,
+  evaluations: EntityEvaluation[],
+  options?: { signal?: AbortSignal; thresholds?: RuleThresholds; domain?: DomainProfile }
 ) => Promise<GeneratedReports>;
 
 export interface OpsWorkerOptions {
@@ -27,8 +30,8 @@ export interface OpsWorkerOptions {
 
 /**
  * Worker（异步执行器）：
- * 独立从 SQLite `tasks` 表领取 `pending` 工单，执行数据拉取、规则分级、跨周记忆匹配、
- * 大模型报告与 BD 话术生成，并将完整结果以乐观锁回写 SQLite（防止覆盖 Watchdog 熔断结果）。
+ * 独立从 SQLite `tasks` 表领取 `pending` 工单，执行数据拉取、规则分级、跨周期记忆匹配、
+ * 大模型报告与负责人话术生成，并以乐观锁回写 SQLite（防止覆盖 Watchdog 熔断结果）。
  */
 export class OpsWorker {
   private pollTimer: NodeJS.Timeout | null = null;
@@ -42,16 +45,12 @@ export class OpsWorker {
     this.taskTimeoutMs = options?.taskTimeoutMs ?? 58_000;
     this.reportGenerator = options?.reportGenerator ?? generateInspectionReports;
     if (this.router) {
-      // 订阅 Router 的异步派发事件，实现秒级响应
       this.router.on("task:dispatched", () => {
         void this.processNextPendingTask();
       });
     }
   }
 
-  /**
-   * 启动后台轮询兜底（即使错过事件或重启恢复，也能从 SQLite 续跑 pending 任务）
-   */
   public start(pollIntervalMs = 3_000): void {
     if (this.pollTimer) return;
     console.log(`⚙️  [Worker] 异步执行器已就绪（轮询兜底间隔 ${pollIntervalMs / 1000}s）`);
@@ -108,36 +107,40 @@ export class OpsWorker {
 
       try {
         const parsedPayload = pending.payload ? JSON.parse(pending.payload) : {};
-        const targetWeek: string | undefined = parsedPayload?.targetWeek || undefined;
+        const targetPeriod: string | undefined =
+          parsedPayload?.targetPeriod || parsedPayload?.targetWeek || undefined;
 
-        // 1. 拉取客户历史用量数据与有效跨周记忆规则
+        // 1. 拉取通用历史用量数据与有效跨周期记忆规则
         const usageRows = db
-          .prepare("SELECT * FROM api_usage_weekly ORDER BY ak_id ASC, week_label ASC")
+          .prepare("SELECT * FROM usage_metrics_weekly ORDER BY id ASC, period ASC")
           .all() as unknown as UsageRow[];
         const memoryRules = db
           .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
           .all() as unknown as MemoryRuleRow[];
 
-        // 2. 执行健康度分级规则引擎（加载持久化阈值 + 跨周记忆豁免）
+        // 2. 执行健康度分级规则引擎（加载持久化阈值 + 行业场景术语 + 跨周期记忆）
         const thresholds = getRuleThresholds();
-        const { weekLabel, evaluations } = evaluateCustomers(
+        const domain = getDomainProfile();
+        const { periodLabel, evaluations } = evaluateEntities(
           usageRows,
           memoryRules,
-          targetWeek,
-          thresholds
+          targetPeriod,
+          thresholds,
+          domain
         );
 
-        // 3. 调用大模型（或离线演示引擎）生成周报与按 BD 分组的沟通话术，并透传 AbortSignal 与当前阈值
-        const generated = await this.reportGenerator(weekLabel, evaluations, {
+        // 3. 调用大模型（或离线演示引擎）生成周期报告与按负责人分组的话术
+        const generated = await this.reportGenerator(periodLabel, evaluations, {
           signal: controller.signal,
           thresholds,
+          domain,
         });
 
         const summaryCounts: Record<EffectiveTier, number> = {
           建议关停: 0,
           空耗预警: 0,
           高失败预警: 0,
-          低下载预警: 0,
+          低采纳预警: 0,
           宽限期观察: 0,
           干预复测观察: 0,
           潜力观察: 0,
@@ -148,53 +151,38 @@ export class OpsWorker {
           summaryCounts[item.effective_tier]++;
         }
 
-        const totalTasksSubmitted = evaluations.reduce(
-          (s, e) => s + e.latest_tasks_submitted,
-          0
-        );
-        const totalTasksFailed = evaluations.reduce(
-          (s, e) => s + e.latest_tasks_failed,
-          0
-        );
-        const totalTasksSucceeded = evaluations.reduce(
-          (s, e) => s + e.latest_tasks_succeeded,
-          0
-        );
-        const totalTasksDownloaded = evaluations.reduce(
-          (s, e) => s + e.latest_tasks_downloaded,
-          0
-        );
+        const totalSubmitted = evaluations.reduce((s, e) => s + e.latest_submitted, 0);
+        const totalFailed = evaluations.reduce((s, e) => s + e.latest_failed, 0);
+        const totalSucceeded = evaluations.reduce((s, e) => s + e.latest_succeeded, 0);
+        const totalAdopted = evaluations.reduce((s, e) => s + e.latest_adopted, 0);
         const overallFailureRate =
-          totalTasksSubmitted > 0
-            ? Number(((totalTasksFailed / totalTasksSubmitted) * 100).toFixed(1))
-            : 0;
-        const overallDownloadRate =
-          totalTasksSucceeded > 0
-            ? Number(((totalTasksDownloaded / totalTasksSucceeded) * 100).toFixed(1))
-            : 0;
+          totalSubmitted > 0 ? Number(((totalFailed / totalSubmitted) * 100).toFixed(1)) : 0;
+        const overallAdoptionRate =
+          totalSucceeded > 0 ? Number(((totalAdopted / totalSucceeded) * 100).toFixed(1)) : 0;
 
         const result: InspectionResult = {
           taskId: pending.id,
-          weekLabel,
+          periodLabel,
           generatedAt: new Date().toISOString(),
           llmMode: generated.llmMode,
           model: generated.model,
-          totalCustomers: evaluations.length,
-          totalCharsUsed: evaluations.reduce((s, e) => s + e.latest_chars_used, 0),
-          totalVideoViews: evaluations.reduce((s, e) => s + e.latest_video_views, 0),
-          totalTasksSubmitted,
-          totalTasksFailed,
-          totalTasksSucceeded,
-          totalTasksDownloaded,
+          domainProfile: domain,
+          totalEntities: evaluations.length,
+          totalUsage: evaluations.reduce((s, e) => s + e.latest_usage, 0),
+          totalOutcome: evaluations.reduce((s, e) => s + e.latest_outcome, 0),
+          totalSubmitted,
+          totalFailed,
+          totalSucceeded,
+          totalAdopted,
           overallFailureRate,
-          overallDownloadRate,
+          overallAdoptionRate,
           summaryCounts,
           evaluations,
           healthReportMarkdown: generated.healthReportMarkdown,
-          bdScriptsMarkdown: generated.bdScriptsMarkdown,
+          ownerScriptsMarkdown: generated.ownerScriptsMarkdown,
         };
 
-        // 4. 乐观锁回写：仅当任务仍为 running 时才落库 completed，避免覆盖 Watchdog 熔断结果
+        // 4. 乐观锁回写：仅当任务仍为 running 时才落库 completed
         const doneIso = new Date().toISOString();
         const completeRes = db
           .prepare(`
@@ -211,7 +199,6 @@ export class OpsWorker {
             `⚠️  [Worker] 工单 ${pending.id} 在执行期间已被 Watchdog 熔断或状态变更，已丢弃过期执行结果。`
           );
         } else {
-          // 同步保存一份 Markdown 归档至 logs/ 目录（已加入 .gitignore）
           this.saveMarkdownArchive(result);
           console.log(`✅ [Worker] 工单 ${pending.id} 执行完成！状态流转：running -> completed`);
         }
@@ -245,9 +232,6 @@ export class OpsWorker {
     }
   }
 
-  /**
-   * 供手动演示模式等待某个指定工单完成
-   */
   public async waitForTask(taskId: string, timeoutMs = 65_000): Promise<TaskRow> {
     const db = getDb();
     const deadline = Date.now() + timeoutMs;
@@ -271,11 +255,11 @@ export class OpsWorker {
     if (!fs.existsSync(logsDir)) {
       fs.mkdirSync(logsDir, { recursive: true });
     }
-    const filePath = path.join(logsDir, `inspection_${result.weekLabel}_${result.taskId}.md`);
+    const filePath = path.join(logsDir, `inspection_${result.periodLabel}_${result.taskId}.md`);
     const combined = [
       result.healthReportMarkdown,
       "\n\n---\n\n",
-      result.bdScriptsMarkdown,
+      result.ownerScriptsMarkdown,
       "",
     ].join("");
     fs.writeFileSync(filePath, combined, "utf-8");

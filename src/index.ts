@@ -10,9 +10,9 @@ import { startWeeklyScheduler } from "./scheduler/cron.js";
 import { startWebConsole } from "./web/server.js";
 import type { InspectionResult } from "./types.js";
 
-async function runManualInspection(targetWeek?: string): Promise<void> {
+async function runManualInspection(targetPeriod?: string): Promise<void> {
   console.log("============================================================");
-  console.log("🚀 AI API 漏斗监测与算力成本治理助手 - 手动巡检演示");
+  console.log("🚀 AI Ops Agent - 全链路漏斗与成本治理手动巡检");
   console.log("============================================================\n");
 
   const router = new OpsRouter();
@@ -22,9 +22,8 @@ async function runManualInspection(targetWeek?: string): Promise<void> {
   worker.start(2_000);
   watchdog.start();
 
-  // 1. Router 立即受理并快速返回（不阻塞）
   const t0 = Date.now();
-  const ack = router.dispatchWeeklyInspection("manual", targetWeek);
+  const ack = router.dispatchWeeklyInspection("manual", targetPeriod);
   const routerElapsed = Date.now() - t0;
 
   console.log(`📨 [Router] 快速响应（耗时 ${routerElapsed}ms）：`);
@@ -32,7 +31,6 @@ async function runManualInspection(targetWeek?: string): Promise<void> {
   console.log(`   状态  : ${ack.status}`);
   console.log(`   说明  : ${ack.message}\n`);
 
-  // 2. 等待后台 Worker 异步消费完成
   const finishedTask = await worker.waitForTask(ack.taskId, 65_000);
 
   worker.stop();
@@ -47,14 +45,14 @@ async function runManualInspection(targetWeek?: string): Promise<void> {
   const result = JSON.parse(finishedTask.result_summary || "{}") as InspectionResult;
 
   console.log("\n============================================================");
-  console.log(`📄 产物一：《AI API 全链路健康度与漏斗巡检周报》  [引擎: ${result.model}]`);
+  console.log(`📄 产物一：《全链路健康度与漏斗巡检周报》  [引擎: ${result.model}]`);
   console.log("============================================================\n");
   console.log(result.healthReportMarkdown);
 
   console.log("\n============================================================");
-  console.log("💬 产物二：《BD 异常客户确认、Badcase 排查与挽留话术》");
+  console.log("💬 产物二：《按负责人分组异常排查与挽留沟通话术》");
   console.log("============================================================\n");
-  console.log(result.bdScriptsMarkdown);
+  console.log(result.ownerScriptsMarkdown);
   console.log("\n============================================================");
   console.log(`✅ 巡检完成！任务记录已持久化至 SQLite tasks 表（ID: ${result.taskId}）。`);
   console.log("============================================================");
@@ -65,21 +63,21 @@ async function runMemoryCommand(subCmd?: string, arg?: string): Promise<void> {
   const action = (subCmd || "list").toLowerCase();
 
   if (action === "list" || action === "ls") {
-    const currentWeek = router.memory.getLatestWeek();
-    const rules = router.memory.listRules({ referenceWeek: currentWeek });
+    const currentPeriod = router.memory.getLatestPeriod();
+    const rules = router.memory.listRules({ referencePeriod: currentPeriod });
     if (rules.length === 0) {
-      console.log("📭 当前暂无生效的跨周业务记忆。");
+      console.log("📭 当前暂无生效的跨周期业务记忆。");
       return;
     }
-    console.log(`🧠 当前跨周业务记忆清单（对照周次：${currentWeek}）：`);
+    console.log(`🧠 当前跨周期业务记忆清单（对照周期：${currentPeriod}）：`);
     console.table(
       rules.map((r) => ({
-        ID: r.id,
+        规则ID: r.id,
         状态: r.status_label,
-        AK: r.ak_id,
-        客户名: r.customer_name,
+        主体ID: r.target_id,
+        主体名称: r.target_name,
         类型: r.rule_type,
-        宽限截止: r.valid_until,
+        有效截止: r.valid_until,
         原因备注: r.reason,
       }))
     );
@@ -134,12 +132,12 @@ async function runChatMode(oneShotMessage?: string): Promise<void> {
   }
 
   console.log("============================================================");
-  console.log("💬 TTS Ops Agent 对话模式已启动（输入 exit 退出）");
+  console.log("💬 AI Ops Agent 对话模式已启动（输入 exit 退出）");
   console.log("示例：");
-  console.log("  • 灰犀牛批量搬运社的BD说他们下周统一发视频，先给2周宽限期，暂时别关停");
+  console.log("  • 给 cust_009 灰犀牛批量搬运社 2 周宽限期，下周统一发布");
+  console.log("  • 哪些客户采纳率低或失败率高？");
   console.log("  • memory list");
-  console.log("  • memory delete 1");
-  console.log("  • 帮我跑一次本周巡检");
+  console.log("  • 帮我跑一次本期巡检");
   console.log("============================================================\n");
 
   const rl = readline.createInterface({ input, output });
@@ -164,7 +162,7 @@ async function runChatMode(oneShotMessage?: string): Promise<void> {
 
 function runDaemon(): void {
   console.log("============================================================");
-  console.log("🛰️  TTS Ops Agent 守护模式已启动（Router + Worker + Watchdog + Cron）");
+  console.log("🛰️  AI Ops Agent 守护模式已启动（Router + Worker + Watchdog + Cron）");
   console.log("============================================================\n");
 
   const router = new OpsRouter();
@@ -209,8 +207,8 @@ function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
   const summary = importUsageCsv(csvText, mode);
   console.log(`📥 CSV 导入完成（模式: ${summary.mode}）：`);
   console.log(`   导入行数 : ${summary.importedRows}`);
-  console.log(`   覆盖周次 : ${summary.weeks.join(", ") || "-"}`);
-  console.log(`   覆盖客户 : ${summary.uniqueCustomers} 家`);
+  console.log(`   覆盖周期 : ${summary.periods.join(", ") || "-"}`);
+  console.log(`   覆盖主体 : ${summary.uniqueEntities} 个`);
   if (summary.warnings.length > 0) {
     console.log("⚠️ 警告：");
     for (const w of summary.warnings) {
@@ -248,13 +246,12 @@ async function main(): Promise<void> {
       break;
     default:
       console.log("可用命令：");
-      console.log("  npm run web                  # 启动本地 Web 交互控制台（支持 CSV 导入与漏斗看板）");
-      console.log("  npm run inspect              # 手动立即触发一次周度巡检并输出报告与 BD 话术");
-      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入脱敏 CSV 业务日志");
+      console.log("  npm run web                  # 启动本地 Web 交互控制台（支持多场景切换、阈值配置与 CSV 导入）");
+      console.log("  npm run inspect              # 手动立即触发一次周期巡检并输出报告与沟通话术");
+      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入通用脱敏 CSV 数据");
       console.log("  npm run chat                 # 进入自然语言对话模式（查漏斗/录宽限或干预记忆/触发巡检）");
-      console.log("  npm run memory:list          # 查看当前所有生效的跨周业务记忆");
-      console.log("  npm run test:memory          # 运行跨会话记忆与防误杀闭环自动化测试");
-      console.log("  npm run test:funnel          # 运行漏斗监测(高失败/低下载Badcase)+CSV复测闭环测试");
+      console.log("  npm run memory:list          # 查看当前所有生效的跨周期业务记忆");
+      console.log("  npm run test:all             # 运行 TypeScript 检查与全部自动化测试套件");
       console.log("  npm run daemon               # 启动后台守护服务（含每周一 09:00 定时巡检 + 看门狗）");
       console.log("  npm run watchdog:test        # 验证 Watchdog 60s 超时熔断告警");
       break;
