@@ -223,6 +223,11 @@ function renderCustomerTable() {
     .map((c) => {
       const failBad = c.latest_tasks_submitted >= 10 && c.failure_rate >= 25;
       const dlBad = c.latest_tasks_succeeded >= 10 && c.download_rate < 25;
+      const secondaryNotes = Array.isArray(c.secondary_risk_notes) ? c.secondary_risk_notes : [];
+      const secondaryPill =
+        secondaryNotes.length > 0
+          ? `<div class="secondary-risk-pill" title="${escapeHtml(secondaryNotes.join("；"))}">⚠️ +${secondaryNotes.length} 项并发风险</div>`
+          : "";
       return `
       <tr>
         <td>
@@ -247,7 +252,7 @@ function renderCustomerTable() {
           <div class="metric-sub">分发 ${fmtWan(c.latest_video_views)}</div>
         </td>
         <td class="center">${c.consecutive_anomaly_weeks > 0 ? `${c.consecutive_anomaly_weeks} 周` : "-"}</td>
-        <td>${getTierBadge(c.effective_tier)}</td>
+        <td>${getTierBadge(c.effective_tier)}${secondaryPill}</td>
         <td>${escapeHtml(c.recommended_action)}</td>
       </tr>
     `;

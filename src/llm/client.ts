@@ -32,9 +32,35 @@ export function hasValidApiKey(): boolean {
   return key.length > 0 && key !== "your_api_key_here";
 }
 
+function createOpenAiClient(timeoutMs = 25_000): OpenAI {
+  return new OpenAI({
+    baseURL: config.apiBase,
+    apiKey: config.apiKey,
+    timeout: timeoutMs,
+    maxRetries: 1,
+  });
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: string; message?: string };
+  return (
+    e.name === "AbortError" ||
+    e.name === "APIUserAbortError" ||
+    e.code === "ABORT_ERR" ||
+    /\babort(ed)?\b/i.test(e.message || "")
+  );
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
 /**
  * 使用大模型进行自然语言意图与实体提取（Router 对话理解层）
- * 若未配置 API_KEY 则返回 null，由 Router 降级至本地中文规则解析器。
+ * 若未配置 API_KEY 或在线调用异常，则返回 null，由 Router 无缝降级至本地中文规则解析器。
  */
 export async function extractRouterIntentWithLlm(
   userMessage: string,
@@ -45,19 +71,16 @@ export async function extractRouterIntentWithLlm(
     return null;
   }
 
-  const client = new OpenAI({
-    baseURL: config.apiBase,
-    apiKey: config.apiKey,
-  });
-
-  const resp = await client.chat.completions.create({
-    model: config.model,
-    temperature: 0,
-    response_format: { type: "json_object" },
-    messages: [
-      {
-        role: "system",
-        content: `你是 AI API 漏斗监测与算力治理助手的 Router 意图理解模块。请从用户输入中识别意图，并严格返回 JSON 对象，不要输出任何额外说明。
+  try {
+    const client = createOpenAiClient(15_000);
+    const resp = await client.chat.completions.create({
+      model: config.model,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      messages: [
+        {
+          role: "system",
+          content: `你是 AI API 漏斗监测与算力治理助手的 Router 意图理解模块。请从用户输入中识别意图，并严格返回 JSON 对象，不要输出任何额外说明。
 当前最新业务周次为：${currentWeek}。
 已知客户目录如下：
 ${JSON.stringify(knownCustomers)}
@@ -70,26 +93,27 @@ ${JSON.stringify(knownCustomers)}
 - "trigger_inspection": 用户想立即触发一次周度巡检。
 - "query_analytics": 用户在询问业务数据或客户/BD 现状（如“哪些客户生成了没下载或失败率高？”、“本周哪个BD名下空耗最严重？”、“哪些客户建议关停？”、“查一下某客户的漏斗数据”）。
 - "unknown": 无法归类。`,
-      },
-      {
-        role: "user",
-        content: userMessage,
-      },
-    ],
-  });
+        },
+        {
+          role: "user",
+          content: userMessage,
+        },
+      ],
+    });
 
-  const content = resp.choices[0]?.message?.content?.trim();
-  if (!content) return null;
-  try {
-    return JSON.parse(content) as ExtractedMemoryIntent;
-  } catch {
+    const content = resp.choices[0]?.message?.content?.trim();
+    if (!content) return null;
+    return JSON.parse(stripJsonCodeFence(content)) as ExtractedMemoryIntent;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`⚠️  [LLM] Router 意图提取失败，已自动降级本地解析器：${msg}`);
     return null;
   }
 }
 
 /**
  * 基于当前巡检数据，调用大模型回答运营人员的数据问答；
- * 未配置 API_KEY 时返回 null，由 Router 本地统计引擎回答。
+ * 未配置 API_KEY 或在线调用异常时返回 null，由 Router 本地统计引擎回答。
  */
 export async function answerOpsQuestionWithLlm(
   question: string,
@@ -100,51 +124,55 @@ export async function answerOpsQuestionWithLlm(
     return null;
   }
 
-  const client = new OpenAI({
-    baseURL: config.apiBase,
-    apiKey: config.apiKey,
-  });
+  try {
+    const client = createOpenAiClient(20_000);
+    const resp = await client.chat.completions.create({
+      model: config.model,
+      temperature: 0.2,
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是 AI API 全链路漏斗监测与算力成本治理助手。请严格根据提供的 JSON 业务数据（包含生成请求数、失败率、成功数、下载率、环比变化、并发风险标签、算力消耗与分发播放量），简洁、专业、数据准确地回答运营人员关于算力空耗、生成失败、生成未下载 Badcase 与流失预警的问题，不编造任何不存在的数据。",
+        },
+        {
+          role: "user",
+          content: `当前周次：${weekLabel}\n业务数据：\n${JSON.stringify(
+            evaluations.map((e) => ({
+              ak_id: e.ak_id,
+              customer_name: e.customer_name,
+              bd_name: e.bd_name,
+              chars_used: e.latest_chars_used,
+              video_views: e.latest_video_views,
+              tasks_submitted: e.latest_tasks_submitted,
+              tasks_failed: e.latest_tasks_failed,
+              tasks_succeeded: e.latest_tasks_succeeded,
+              tasks_downloaded: e.latest_tasks_downloaded,
+              failure_rate_pct: e.failure_rate,
+              download_rate_pct: e.download_rate,
+              failure_rate_delta_pct: e.failure_rate_delta,
+              download_rate_delta_pct: e.download_rate_delta,
+              churn_risk_signal: e.churn_risk_signal,
+              risk_tags: e.risk_tags,
+              secondary_risk_notes: e.secondary_risk_notes,
+              consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
+              raw_tier: e.raw_tier,
+              effective_tier: e.effective_tier,
+              memory_rules: e.active_memory_rules.map(
+                (r) => `${r.rule_type}(至${r.valid_until}): ${r.reason}`
+              ),
+            }))
+          )}\n\n运营提问：${question}`,
+        },
+      ],
+    });
 
-  const resp = await client.chat.completions.create({
-    model: config.model,
-    temperature: 0.2,
-    messages: [
-      {
-        role: "system",
-        content:
-          "你是 AI API 全链路漏斗监测与算力成本治理助手。请严格根据提供的 JSON 业务数据（包含生成请求数、失败率、成功数、下载率、环比变化、算力消耗与分发播放量），简洁、专业、数据准确地回答运营人员关于算力空耗、生成失败、生成未下载 Badcase 与流失预警的问题，不编造任何不存在的数据。",
-      },
-      {
-        role: "user",
-        content: `当前周次：${weekLabel}\n业务数据：\n${JSON.stringify(
-          evaluations.map((e) => ({
-            ak_id: e.ak_id,
-            customer_name: e.customer_name,
-            bd_name: e.bd_name,
-            chars_used: e.latest_chars_used,
-            video_views: e.latest_video_views,
-            tasks_submitted: e.latest_tasks_submitted,
-            tasks_failed: e.latest_tasks_failed,
-            tasks_succeeded: e.latest_tasks_succeeded,
-            tasks_downloaded: e.latest_tasks_downloaded,
-            failure_rate_pct: e.failure_rate,
-            download_rate_pct: e.download_rate,
-            failure_rate_delta_pct: e.failure_rate_delta,
-            download_rate_delta_pct: e.download_rate_delta,
-            churn_risk_signal: e.churn_risk_signal,
-            consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
-            raw_tier: e.raw_tier,
-            effective_tier: e.effective_tier,
-            memory_rule: e.active_memory_rule
-              ? `${e.active_memory_rule.rule_type}: ${e.active_memory_rule.reason}`
-              : null,
-          }))
-        )}\n\n运营提问：${question}`,
-      },
-    ],
-  });
-
-  return resp.choices[0]?.message?.content?.trim() || null;
+    return resp.choices[0]?.message?.content?.trim() || null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`⚠️  [LLM] 数据问答调用失败，已自动降级本地统计引擎：${msg}`);
+    return null;
+  }
 }
 
 function fmtNum(n: number): string {
@@ -160,11 +188,12 @@ function fmtWan(n: number): string {
 
 /**
  * 调用 OpenAI 兼容格式大模型生成周报与 BD 沟通话术；
- * 若本地未配置有效 API_KEY，则自动降级为离线高保真模板合成引擎以便演示。
+ * 若本地未配置有效 API_KEY 或在线接口发生非取消类异常，自动降级为本地离线引擎。
  */
 export async function generateInspectionReports(
   weekLabel: string,
-  evaluations: CustomerEvaluation[]
+  evaluations: CustomerEvaluation[],
+  options?: { signal?: AbortSignal }
 ): Promise<GeneratedReports> {
   if (!hasValidApiKey()) {
     console.log(
@@ -178,10 +207,7 @@ export async function generateInspectionReports(
     };
   }
 
-  const client = new OpenAI({
-    baseURL: config.apiBase,
-    apiKey: config.apiKey,
-  });
+  const client = createOpenAiClient(30_000);
 
   const payloadForLlm = {
     weekLabel,
@@ -201,76 +227,97 @@ export async function generateInspectionReports(
       failure_rate_delta_pct: e.failure_rate_delta,
       download_rate_delta_pct: e.download_rate_delta,
       churn_risk_signal: e.churn_risk_signal,
+      risk_tags: e.risk_tags,
+      secondary_risk_notes: e.secondary_risk_notes,
       consecutive_anomaly_weeks: e.consecutive_anomaly_weeks,
       raw_tier: e.raw_tier,
       effective_tier: e.effective_tier,
-      memory_rule: e.active_memory_rule
-        ? {
-            rule_type: e.active_memory_rule.rule_type,
-            reason: e.active_memory_rule.reason,
-            valid_until: e.active_memory_rule.valid_until,
-          }
-        : null,
+      memory_rules: e.active_memory_rules.map((r) => ({
+        rule_type: r.rule_type,
+        reason: r.reason,
+        valid_until: r.valid_until,
+      })),
       recommended_action: e.recommended_action,
     })),
   };
 
   console.log(`🤖 [LLM] 正在调用大模型 (${config.model}) 生成周度报告与 BD 沟通话术...`);
 
-  const [reportResp, bdResp] = await Promise.all([
-    client.chat.completions.create({
-      model: config.model,
-      temperature: 0.3,
-      messages: [
+  try {
+    const requestOptions = options?.signal ? { signal: options.signal } : undefined;
+    const [reportResp, bdResp] = await Promise.all([
+      client.chat.completions.create(
         {
-          role: "system",
-          content:
-            "你是一名资深的 AI 产品运营与算力成本治理专家。请严格基于提供的 JSON 巡检数据，用清晰的中文 Markdown 撰写一份《AI API 全链路健康度与漏斗巡检周报》，包含：1) 核心总览指标（算力消耗、全局生成失败率、生成→下载转化率及浪费估算）；2) 分级明细清单（必须将命中 grace_period 宽限规则的客户归类到「宽限期观察」，将命中 intervention_watch 干预规则的客户归类到「干预复测观察」并对比环比变化；其余按建议关停、高失败预警、低下载预警(Badcase/隐性流失)、空耗预警、潜力观察、健康高产列示）；3) 本周重点治理与 Badcase 排查动作建议。不得编造未出现在数据中的客户或数字。",
+          model: config.model,
+          temperature: 0.3,
+          messages: [
+            {
+              role: "system",
+              content:
+                "你是一名资深的 AI 产品运营与算力成本治理专家。请严格基于提供的 JSON 巡检数据，用清晰的中文 Markdown 撰写一份《AI API 全链路健康度与漏斗巡检周报》，包含：1) 核心总览指标（算力消耗、全局生成失败率、生成→下载转化率及浪费估算）；2) 分级明细清单（必须将命中 grace_period 宽限规则的客户归类到「宽限期观察」，将命中 intervention_watch 干预规则的客户归类到「干预复测观察」并对比环比变化，同时不能遗漏 secondary_risk_notes 中的并发风险；其余按建议关停、高失败预警、低下载预警(Badcase/隐性流失)、空耗预警、潜力观察、健康高产列示）；3) 本周重点治理与 Badcase 排查动作建议。不得编造未出现在数据中的客户或数字。",
+            },
+            {
+              role: "user",
+              content: `以下是 ${weekLabel} 周的完整巡检统计数据，请生成《AI API 全链路健康度与漏斗巡检周报》：\n\`\`\`json\n${JSON.stringify(
+                payloadForLlm,
+                null,
+                2
+              )}\n\`\`\``,
+            },
+          ],
         },
+        requestOptions
+      ),
+      client.chat.completions.create(
         {
-          role: "user",
-          content: `以下是 ${weekLabel} 周的完整巡检统计数据，请生成《AI API 全链路健康度与漏斗巡检周报》：\n\`\`\`json\n${JSON.stringify(
-            payloadForLlm,
-            null,
-            2
-          )}\n\`\`\``,
+          model: config.model,
+          temperature: 0.4,
+          messages: [
+            {
+              role: "system",
+              content:
+                "你是一名 AI 产品运营负责人。请仅针对数据中的异常客户（raw_tier 为「建议关停」「空耗预警」「高失败预警」「低下载预警」的客户，包括处于宽限观察或干预复测中的客户），按 `bd_name` 分组生成《BD 异常客户确认、Badcase 排查与挽留话术》。每位 BD 下方先用表格明确列出：客户名、AK、核心异常指标（消耗/分发或失败率/下载率）、建议动作（若命中 memory_rules 必须注明规则类型与原因，若存在 secondary_risk_notes 需一并提醒），再针对不同异常类型给出可直接复制发给该 BD 或客户的专业飞书/微信沟通话术（空耗讲核查限流、高失败讲接口排障、低下载讲 Badcase 样本收集与效果调优）。",
+            },
+            {
+              role: "user",
+              content: `以下是 ${weekLabel} 周的巡检数据，请按 bd_name 分组生成《BD 异常客户确认、Badcase 排查与挽留话术》：\n\`\`\`json\n${JSON.stringify(
+                payloadForLlm,
+                null,
+                2
+              )}\n\`\`\``,
+            },
+          ],
         },
-      ],
-    }),
-    client.chat.completions.create({
-      model: config.model,
-      temperature: 0.4,
-      messages: [
-        {
-          role: "system",
-          content:
-            "你是一名 AI 产品运营负责人。请仅针对数据中的异常客户（raw_tier 为「建议关停」「空耗预警」「高失败预警」「低下载预警」的客户，包括处于宽限观察或干预复测中的客户），按 `bd_name` 分组生成《BD 异常客户确认、Badcase 排查与挽留话术》。每位 BD 下方先用表格明确列出：客户名、AK、核心异常指标（消耗/分发或失败率/下载率）、建议动作（若命中 memory_rule 必须注明规则类型与原因），再针对不同异常类型给出可直接复制发给该 BD 或客户的专业飞书/微信沟通话术（空耗讲核查限流、高失败讲接口排障、低下载讲 Badcase 样本收集与效果调优）。",
-        },
-        {
-          role: "user",
-          content: `以下是 ${weekLabel} 周的巡检数据，请按 bd_name 分组生成《BD 异常客户确认、Badcase 排查与挽留话术》：\n\`\`\`json\n${JSON.stringify(
-            payloadForLlm,
-            null,
-            2
-          )}\n\`\`\``,
-        },
-      ],
-    }),
-  ]);
+        requestOptions
+      ),
+    ]);
 
-  const healthReportMarkdown =
-    reportResp.choices[0]?.message?.content?.trim() ||
-    buildOfflineHealthReport(weekLabel, evaluations);
-  const bdScriptsMarkdown =
-    bdResp.choices[0]?.message?.content?.trim() ||
-    buildOfflineBdScripts(weekLabel, evaluations);
+    const healthReportMarkdown =
+      reportResp.choices[0]?.message?.content?.trim() ||
+      buildOfflineHealthReport(weekLabel, evaluations);
+    const bdScriptsMarkdown =
+      bdResp.choices[0]?.message?.content?.trim() ||
+      buildOfflineBdScripts(weekLabel, evaluations);
 
-  return {
-    llmMode: "live",
-    model: config.model,
-    healthReportMarkdown,
-    bdScriptsMarkdown,
-  };
+    return {
+      llmMode: "live",
+      model: config.model,
+      healthReportMarkdown,
+      bdScriptsMarkdown,
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortError(err)) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`⚠️  [LLM] 周报生成调用失败，已自动降级本地离线引擎：${msg}`);
+    return {
+      llmMode: "mock",
+      model: `${config.model} (fallback-offline)`,
+      healthReportMarkdown: buildOfflineHealthReport(weekLabel, evaluations),
+      bdScriptsMarkdown: buildOfflineBdScripts(weekLabel, evaluations),
+    };
+  }
 }
 
 /**

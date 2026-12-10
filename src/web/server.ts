@@ -110,12 +110,45 @@ function buildBdScriptCards(
   return cards;
 }
 
-function readRequestBody(req: http.IncomingMessage): Promise<string> {
+const MAX_REQUEST_BODY_BYTES = 5 * 1024 * 1024; // 5MB 请求体上限
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`请求体超过最大限制（${Math.round(maxBytes / 1024 / 1024)}MB）`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+function readRequestBody(
+  req: http.IncomingMessage,
+  maxBytes = MAX_REQUEST_BODY_BYTES
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-    req.on("error", reject);
+    let totalBytes = 0;
+    let settled = false;
+
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        req.destroy();
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf-8"));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -435,7 +468,13 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       // --- Static Frontend Assets ---
       const safePath = pathname === "/" ? "/index.html" : pathname;
       const fullPath = path.resolve(PUBLIC_DIR, `.${safePath}`);
-      if (!fullPath.startsWith(PUBLIC_DIR) || !fs.existsSync(fullPath)) {
+      const relPath = path.relative(PUBLIC_DIR, fullPath);
+      if (
+        relPath.startsWith("..") ||
+        path.isAbsolute(relPath) ||
+        !fs.existsSync(fullPath) ||
+        !fs.statSync(fullPath).isFile()
+      ) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("404 Not Found");
         return;
@@ -447,6 +486,10 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       res.writeHead(200, { "Content-Type": mime });
       res.end(content);
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { ok: false, error: err.message });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.error("❌ [Web API Error]", msg);
       sendJson(res, 500, { ok: false, error: msg });

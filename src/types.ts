@@ -55,6 +55,12 @@ export type ChurnRiskSignal =
   | "效果不满/Badcase流失风险"
   | "无明显风险";
 
+export type RiskTag =
+  | "算力空耗-连续异常"
+  | "算力空耗-首次预警"
+  | "硬失败预警"
+  | "低下载Badcase";
+
 export interface CustomerEvaluation {
   ak_id: string;
   customer_name: string;
@@ -76,7 +82,10 @@ export interface CustomerEvaluation {
   raw_tier: HealthTier;
   effective_tier: EffectiveTier;
   churn_risk_signal: ChurnRiskSignal;
+  risk_tags: RiskTag[];
+  secondary_risk_notes: string[];
   active_memory_rule: MemoryRuleRow | null;
+  active_memory_rules: MemoryRuleRow[];
   recommended_action: string;
   history: Array<{
     week_label: string;

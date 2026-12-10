@@ -1,4 +1,5 @@
 import { getDb } from "./index.js";
+import { parseIsoWeek } from "../rules/weekUtils.js";
 
 export interface CsvImportResult {
   importedRows: number;
@@ -150,6 +151,12 @@ export function importUsageCsv(
       continue;
     }
 
+    if (!parseIsoWeek(weekLabel)) {
+      warnings.push(
+        `第 ${i + 1} 行 (${akId}) 周次 "${weekLabel}" 非标准 ISO 周次格式（YYYY-Www），可能影响周环比与连续周计算`
+      );
+    }
+
     const bdName =
       colIdx.bd_name >= 0 && cols[colIdx.bd_name] ? cols[colIdx.bd_name].trim() : "未分配";
     const charsUsed = colIdx.chars_used >= 0 ? parseNonNegInt(cols[colIdx.chars_used]) : 0;
@@ -163,14 +170,36 @@ export function importUsageCsv(
     const downloaded =
       colIdx.tasks_downloaded >= 0 ? parseNonNegInt(cols[colIdx.tasks_downloaded]) : 0;
 
-    // 自动补全漏斗字段一致性
+    // 自动补全与校验漏斗字段一致性
     if (submitted > 0 && succeeded === 0 && failed <= submitted) {
       succeeded = submitted - failed;
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;
     } else if (submitted > 0 && failed > submitted) {
+      warnings.push(
+        `第 ${i + 1} 行 (${akId}/${weekLabel}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
+      );
       failed = submitted;
       succeeded = 0;
+    } else if (submitted > 0 && failed + succeeded > submitted) {
+      const correctedSubmitted = failed + succeeded;
+      warnings.push(
+        `第 ${i + 1} 行 (${akId}/${weekLabel}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已自动修正发起数为 ${correctedSubmitted}`
+      );
+      submitted = correctedSubmitted;
+    }
+
+    let safeDownloaded = downloaded;
+    if (succeeded > 0 && downloaded > succeeded) {
+      safeDownloaded = succeeded;
+      warnings.push(
+        `第 ${i + 1} 行 (${akId}/${weekLabel}) 下载数(${downloaded})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
+      );
+    } else if (submitted > 0 && succeeded === 0 && downloaded > 0) {
+      safeDownloaded = 0;
+      warnings.push(
+        `第 ${i + 1} 行 (${akId}/${weekLabel}) 成功数为 0 但下载数为 ${downloaded}，已自动修正为 0`
+      );
     }
 
     parsedRows.push({
@@ -183,7 +212,7 @@ export function importUsageCsv(
       tasks_submitted: submitted,
       tasks_failed: failed,
       tasks_succeeded: succeeded,
-      tasks_downloaded: Math.min(downloaded, Math.max(succeeded, downloaded)),
+      tasks_downloaded: safeDownloaded,
     });
   }
 

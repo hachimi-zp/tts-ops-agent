@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { getDb } from "../db/index.js";
 import { evaluateCustomers } from "../rules/healthClassifier.js";
-import { generateInspectionReports } from "../llm/client.js";
+import { generateInspectionReports, type GeneratedReports } from "../llm/client.js";
 import type {
+  CustomerEvaluation,
   EffectiveTier,
   InspectionResult,
   MemoryRuleRow,
@@ -12,18 +13,33 @@ import type {
 } from "../types.js";
 import type { OpsRouter } from "./router.js";
 
+export type ReportGeneratorFn = (
+  weekLabel: string,
+  evaluations: CustomerEvaluation[],
+  options?: { signal?: AbortSignal }
+) => Promise<GeneratedReports>;
+
+export interface OpsWorkerOptions {
+  taskTimeoutMs?: number;
+  reportGenerator?: ReportGeneratorFn;
+}
+
 /**
  * Worker（异步执行器）：
  * 独立从 SQLite `tasks` 表领取 `pending` 工单，执行数据拉取、规则分级、跨周记忆匹配、
- * 大模型报告与 BD 话术生成，并将完整结果回写 SQLite 与本地报告日志。
+ * 大模型报告与 BD 话术生成，并将完整结果以乐观锁回写 SQLite（防止覆盖 Watchdog 熔断结果）。
  */
 export class OpsWorker {
   private pollTimer: NodeJS.Timeout | null = null;
   private isProcessing = false;
   private readonly router?: OpsRouter;
+  private readonly taskTimeoutMs: number;
+  private readonly reportGenerator: ReportGeneratorFn;
 
-  constructor(router?: OpsRouter) {
+  constructor(router?: OpsRouter, options?: OpsWorkerOptions) {
     this.router = router;
+    this.taskTimeoutMs = options?.taskTimeoutMs ?? 58_000;
+    this.reportGenerator = options?.reportGenerator ?? generateInspectionReports;
     if (this.router) {
       // 订阅 Router 的异步派发事件，实现秒级响应
       this.router.on("task:dispatched", () => {
@@ -81,6 +97,14 @@ export class OpsWorker {
 
       console.log(`🔧 [Worker] 已领取工单 ${pending.id}，状态流转：pending -> running`);
 
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => {
+        controller.abort(
+          new Error(`Worker 执行超时（>${Math.round(this.taskTimeoutMs / 1000)}s），已主动中断请求`)
+        );
+      }, this.taskTimeoutMs);
+      timeoutTimer.unref();
+
       try {
         const parsedPayload = pending.payload ? JSON.parse(pending.payload) : {};
         const targetWeek: string | undefined = parsedPayload?.targetWeek || undefined;
@@ -100,8 +124,10 @@ export class OpsWorker {
           targetWeek
         );
 
-        // 3. 调用大模型（或离线演示引擎）生成周报与按 BD 分组的沟通话术
-        const generated = await generateInspectionReports(weekLabel, evaluations);
+        // 3. 调用大模型（或离线演示引擎）生成周报与按 BD 分组的沟通话术，并透传 AbortSignal
+        const generated = await this.reportGenerator(weekLabel, evaluations, {
+          signal: controller.signal,
+        });
 
         const summaryCounts: Record<EffectiveTier, number> = {
           建议关停: 0,
@@ -164,31 +190,49 @@ export class OpsWorker {
           bdScriptsMarkdown: generated.bdScriptsMarkdown,
         };
 
-        // 4. 结果落库并标记 completed
+        // 4. 乐观锁回写：仅当任务仍为 running 时才落库 completed，避免覆盖 Watchdog 熔断结果
         const doneIso = new Date().toISOString();
-        db.prepare(`
-          UPDATE tasks
-          SET status = 'completed',
-              result_summary = ?,
-              updated_at = ?
-          WHERE id = ?
-        `).run(JSON.stringify(result), doneIso, pending.id);
+        const completeRes = db
+          .prepare(`
+            UPDATE tasks
+            SET status = 'completed',
+                result_summary = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'running'
+          `)
+          .run(JSON.stringify(result), doneIso, pending.id);
 
-        // 同步保存一份 Markdown 归档至 logs/ 目录（已加入 .gitignore）
-        this.saveMarkdownArchive(result);
-
-        console.log(`✅ [Worker] 工单 ${pending.id} 执行完成！状态流转：running -> completed`);
+        if (Number(completeRes.changes) === 0) {
+          console.warn(
+            `⚠️  [Worker] 工单 ${pending.id} 在执行期间已被 Watchdog 熔断或状态变更，已丢弃过期执行结果。`
+          );
+        } else {
+          // 同步保存一份 Markdown 归档至 logs/ 目录（已加入 .gitignore）
+          this.saveMarkdownArchive(result);
+          console.log(`✅ [Worker] 工单 ${pending.id} 执行完成！状态流转：running -> completed`);
+        }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         const failIso = new Date().toISOString();
-        db.prepare(`
-          UPDATE tasks
-          SET status = 'failed',
-              error_message = ?,
-              updated_at = ?
-          WHERE id = ?
-        `).run(errMsg, failIso, pending.id);
-        console.error(`❌ [Worker] 工单 ${pending.id} 执行失败：${errMsg}`);
+        const failRes = db
+          .prepare(`
+            UPDATE tasks
+            SET status = 'failed',
+                error_message = ?,
+                updated_at = ?
+            WHERE id = ? AND status = 'running'
+          `)
+          .run(errMsg, failIso, pending.id);
+
+        if (Number(failRes.changes) === 0) {
+          console.warn(
+            `⚠️  [Worker] 工单 ${pending.id} 失败回写已跳过（已被 Watchdog 提前标记 failed）：${errMsg}`
+          );
+        } else {
+          console.error(`❌ [Worker] 工单 ${pending.id} 执行失败：${errMsg}`);
+        }
+      } finally {
+        clearTimeout(timeoutTimer);
       }
 
       return true;

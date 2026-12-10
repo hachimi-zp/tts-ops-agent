@@ -12,6 +12,7 @@
     "memory:list": "tsx src/index.ts memory list",
     "test:memory": "tsx src/tests/memoryLoop.test.ts",
     "test:funnel": "tsx src/tests/funnelLoop.test.ts",
+    "test:reliability": "tsx src/tests/reliability.test.ts",
     "daemon": "tsx src/index.ts daemon",
     "watchdog:test": "tsx src/index.ts watchdog-test",
     "typecheck": "tsc --noEmit"

@@ -32,6 +32,10 @@ export interface RouterReply {
   purgedCount?: number;
 }
 
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 const CN_NUM_MAP: Record<string, number> = {
   一: 1,
   二: 2,
@@ -306,9 +310,12 @@ export class OpsRouter extends EventEmitter {
         : undefined;
 
       if (!matchedCustomer) {
+        const sortedByLen = [...knownCustomers].sort(
+          (a, b) => b.customer_name.length - a.customer_name.length
+        );
         matchedCustomer =
-          knownCustomers.find((c) => text.includes(c.customer_name)) ||
-          knownCustomers.find((c) => {
+          sortedByLen.find((c) => text.includes(c.customer_name)) ||
+          sortedByLen.find((c) => {
             const prefix = c.customer_name.slice(0, 3);
             return prefix.length >= 3 && text.includes(prefix);
           });
@@ -401,12 +408,19 @@ export class OpsRouter extends EventEmitter {
           return `${h.week_label}: 消耗 ${fmt(h.chars_used)} | 失败率 ${fRate} (${h.tasks_failed}/${h.tasks_submitted}) | 下载率 ${dRate} (${h.tasks_downloaded}/${h.tasks_succeeded}) | 分发 ${fmt(h.video_views)}`;
         })
         .join("\n   • ");
-      const memNote = specificCustomer.active_memory_rule
-        ? `\n🧠 命中跨周记忆（${specificCustomer.active_memory_rule.rule_type}）：观察至 ${specificCustomer.active_memory_rule.valid_until}（${specificCustomer.active_memory_rule.reason}）`
-        : "";
+      const memNote =
+        specificCustomer.active_memory_rules.length > 0
+          ? `\n🧠 命中跨周记忆：${specificCustomer.active_memory_rules
+              .map((r) => `[${r.rule_type} 至 ${r.valid_until}] ${r.reason}`)
+              .join("；")}`
+          : "";
+      const riskNote =
+        specificCustomer.risk_tags.length > 0
+          ? `\n• 风险标签：${specificCustomer.risk_tags.join(" / ")}`
+          : "";
       return [
         `🔎 客户「${specificCustomer.customer_name}」（${specificCustomer.ak_id} | BD：${specificCustomer.bd_name}）最新诊断：`,
-        `• 当前有效分级：【${specificCustomer.effective_tier}】（流失信号：${specificCustomer.churn_risk_signal}）`,
+        `• 当前有效分级：【${specificCustomer.effective_tier}】（流失信号：${specificCustomer.churn_risk_signal}）${riskNote}`,
         `• 本周漏斗（${weekLabel}）：发起 ${specificCustomer.latest_tasks_submitted} 次 → 失败 ${specificCustomer.latest_tasks_failed} 次（**${specificCustomer.failure_rate}%**）→ 成功 ${specificCustomer.latest_tasks_succeeded} 次 → 下载 ${specificCustomer.latest_tasks_downloaded} 次（**${specificCustomer.download_rate}%**）`,
         `• 算力与分发：消耗 ${fmt(specificCustomer.latest_chars_used)} | 分发 ${fmt(specificCustomer.latest_video_views)} 次`,
         `• 建议动作：${specificCustomer.recommended_action}${memNote}`,
@@ -580,7 +594,8 @@ export class OpsRouter extends EventEmitter {
   private extractCleanReason(text: string, customerName?: string): string {
     let cleaned = text.trim();
     if (customerName) {
-      cleaned = cleaned.replace(new RegExp(`(?:客户)?${customerName}的?`, "g"), "").trim();
+      const safeName = escapeRegExp(customerName);
+      cleaned = cleaned.replace(new RegExp(`(?:客户)?${safeName}的?`, "g"), "").trim();
     }
     cleaned = cleaned.replace(/^[，,：:\s]+/, "").trim();
     return cleaned.length > 0 ? cleaned : text.trim();
@@ -600,7 +615,10 @@ export class OpsRouter extends EventEmitter {
     if (customerName) {
       const byExact = knownCustomers.find((c) => c.customer_name === customerName);
       if (byExact) return byExact;
-      const byFuzzy = knownCustomers.find(
+      const sortedByLen = [...knownCustomers].sort(
+        (a, b) => b.customer_name.length - a.customer_name.length
+      );
+      const byFuzzy = sortedByLen.find(
         (c) =>
           c.customer_name.includes(customerName) ||
           customerName.includes(c.customer_name)

@@ -1,5 +1,6 @@
 import { getDb } from "../db/index.js";
 import { isRuleValidForWeek } from "../rules/healthClassifier.js";
+import { addIsoWeeks } from "../rules/weekUtils.js";
 import type { MemoryRuleRow } from "../types.js";
 
 export interface AddMemoryRuleInput {
@@ -149,16 +150,8 @@ export class MemoryService {
 }
 
 /**
- * 周次偏移工具：例如 addWeeksToLabel("2026-W10", 2) => "2026-W12"
+ * 周次偏移工具：基于标准 ISO-8601 周日历（兼容 52/53 周跨年），例如 addWeeksToLabel("2026-W10", 2) => "2026-W12"
  */
 export function addWeeksToLabel(baseWeek: string, deltaWeeks: number): string {
-  const match = baseWeek.match(/^(\d{4})-W(\d{2})$/);
-  if (!match) return baseWeek;
-  let year = Number(match[1]);
-  let week = Number(match[2]) + deltaWeeks;
-  while (week > 52) {
-    week -= 52;
-    year += 1;
-  }
-  return `${year}-W${String(week).padStart(2, "0")}`;
+  return addIsoWeeks(baseWeek, deltaWeeks);
 }
