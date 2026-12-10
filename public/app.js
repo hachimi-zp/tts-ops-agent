@@ -3,6 +3,8 @@ const state = {
   activeTierFilter: "ALL",
   scriptsViewMode: "auto", // "auto" | "cards" | "llm"
   selectedPresetId: "general_ai_api",
+  csvModalTab: "single", // "single" | "multi"
+  multiTables: [], // Array<{ uid, tableName, csvText, headers, rowCount, role, joinKeyColumn, periodColumn, detectedMapping, editingText }>
   pollingTimer: null,
 };
 
@@ -816,13 +818,418 @@ async function resetDomainToDefault() {
   }
 }
 
-// --- CSV Import Modal ---
+// --- CSV Import Modal (Single & Multi-Table) ---
+function switchCsvModalTab(tab) {
+  state.csvModalTab = tab;
+  const isMulti = tab === "multi";
+  document.getElementById("csvTabSingleBtn").classList.toggle("active", !isMulti);
+  document.getElementById("csvTabMultiBtn").classList.toggle("active", isMulti);
+  document.getElementById("csvPaneSingle").classList.toggle("hidden", isMulti);
+  document.getElementById("csvPaneMulti").classList.toggle("hidden", !isMulti);
+  document.getElementById("csvConfirmImportBtn").classList.toggle("hidden", isMulti);
+  document.getElementById("multiPreviewBtn").classList.toggle("hidden", !isMulti);
+  document.getElementById("multiConfirmImportBtn").classList.toggle("hidden", !isMulti);
+  if (isMulti) {
+    renderMultiTablesList();
+  }
+}
+
 function openCsvModal() {
   document.getElementById("csvImportModal").classList.remove("hidden");
+  switchCsvModalTab(state.csvModalTab || "single");
 }
 
 function closeCsvModal() {
   document.getElementById("csvImportModal").classList.add("hidden");
+}
+
+async function addMultiTableFromText(tableName, csvText) {
+  const trimmed = String(csvText || "").trim();
+  if (!trimmed) return;
+  try {
+    const resp = await fetch("/api/import-multi/inspect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tableName, csvText: trimmed }),
+    });
+    const info = await resp.json();
+    if (!resp.ok || !info.ok) {
+      throw new Error(info.error || `解析表 ${tableName} 失败`);
+    }
+    state.multiTables.push({
+      uid: `tbl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      tableName: info.tableName,
+      csvText: trimmed,
+      headers: info.headers,
+      rowCount: info.rowCount,
+      role: info.suggestedRole,
+      joinKeyColumn: info.suggestedJoinKey,
+      periodColumn: info.suggestedPeriodColumn || "",
+      detectedMapping: info.detectedMapping || {},
+      editingText: false,
+    });
+    document.getElementById("multiPreviewBox").classList.add("hidden");
+    renderMultiTablesList();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function handleMultiCsvFilesSelected(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      void addMultiTableFromText(file.name, String(reader.result || ""));
+    };
+    reader.onerror = () => showToast(`读取 ${file.name} 失败`, "error");
+    reader.readAsText(file, "utf-8");
+  }
+}
+
+async function loadMultiTableThreeWayDemo() {
+  state.multiTables = [];
+  const t1 = [
+    "客户编号,客户名,负责人",
+    "10086,星云AI科技,林晓峰",
+    "org-alpha-01,阿尔法企业团队,陈思瑶",
+    "cust_009,灰犀牛批量搬运社,赵婉清",
+  ].join("\n");
+  const t2 = [
+    "creator_id,period,submitted,failed,succeeded,adopted",
+    "10086,2026-W11,120,48,72,60",
+    "org-alpha-01,2026-W11,40,2,38,4",
+    "org-alpha-01,2026-W11,45,2,43,5",
+    "cust_009,2026-W11,160,8,152,10",
+  ].join("\n");
+  const t3 = [
+    "billing_uid,week,usage,outcome",
+    "10086,2026-W11,210000,15000",
+    "org-alpha-01,2026-W11,280000,3200",
+    "cust_009,2026-W11,680000,120",
+  ].join("\n");
+
+  await addMultiTableFromText("1_客户与负责人表.csv", t1);
+  await addMultiTableFromText("2_制作漏斗明细表.csv", t2);
+  await addMultiTableFromText("3_算力消耗与产发表.csv", t3);
+  showToast("已加载 3 张异名主键演示表，点击【预览关联结果】查看拼合效果！", "success");
+}
+
+function addBlankManualMultiTable() {
+  const idx = state.multiTables.length + 1;
+  state.multiTables.push({
+    uid: `tbl_${Date.now()}_${idx}`,
+    tableName: `自定义表_${idx}.csv`,
+    csvText: "",
+    headers: [],
+    rowCount: 0,
+    role: "auto",
+    joinKeyColumn: "",
+    periodColumn: "",
+    detectedMapping: {},
+    editingText: true,
+  });
+  renderMultiTablesList();
+}
+
+function renderMultiTablesList() {
+  const container = document.getElementById("multiTablesList");
+  if (!container) return;
+
+  if (state.multiTables.length === 0) {
+    container.innerHTML =
+      '<div class="empty-state" style="padding:18px;">暂未添加任何表。可拖入 2–3 张 CSV 文件，或点击上方【🧪 加载 3 表关联示例】体验。</div>';
+    return;
+  }
+
+  container.innerHTML = state.multiTables
+    .map((t, index) => {
+      const roleBadge =
+        t.role === "dimension"
+          ? '<span class="badge badge-grace">维度表 (主档)</span>'
+          : t.role === "fact"
+          ? '<span class="badge badge-running">事实指标表 (含周期)</span>'
+          : '<span class="badge badge-normal">自动识别</span>';
+
+      const headerOptions = (t.headers || [])
+        .map(
+          (h) =>
+            `<option value="${escapeHtml(h)}" ${h === t.joinKeyColumn ? "selected" : ""}>${escapeHtml(h)}</option>`
+        )
+        .join("");
+
+      const periodOptions =
+        `<option value="">（自动识别）</option>` +
+        (t.headers || [])
+          .map(
+            (h) =>
+              `<option value="${escapeHtml(h)}" ${h === t.periodColumn ? "selected" : ""}>${escapeHtml(h)}</option>`
+          )
+          .join("");
+
+      const mappedTags = Object.entries(t.detectedMapping || {})
+        .map(([k, v]) => `<span class="ak-code">${escapeHtml(k)} ← ${escapeHtml(v)}</span>`)
+        .join(" ");
+
+      return `
+      <div class="multi-table-card" data-uid="${escapeHtml(t.uid)}">
+        <div class="multi-table-card-head">
+          <div class="multi-table-title">
+            <strong>#${index + 1} ${escapeHtml(t.tableName)}</strong>
+            ${roleBadge}
+            <span class="metric-sub">${t.rowCount} 行 · ${t.headers.length} 列</span>
+          </div>
+          <div class="panel-btn-group">
+            <button type="button" class="btn btn-outline btn-sm multi-toggle-edit-btn" data-uid="${escapeHtml(t.uid)}">
+              ${t.editingText ? "收起内容" : "编辑/粘贴"}
+            </button>
+            <button type="button" class="btn btn-danger-ghost multi-remove-btn" data-uid="${escapeHtml(t.uid)}">移除</button>
+          </div>
+        </div>
+
+        ${
+          t.headers.length > 0
+            ? `
+        <div class="multi-table-controls">
+          <div class="rule-field">
+            <label class="form-label">表角色</label>
+            <select class="text-input multi-role-select" data-uid="${escapeHtml(t.uid)}">
+              <option value="dimension" ${t.role === "dimension" ? "selected" : ""}>维度表（客户/负责人主档，无周期）</option>
+              <option value="fact" ${t.role === "fact" ? "selected" : ""}>事实指标表（制作/消耗/产出，含周期）</option>
+            </select>
+          </div>
+          <div class="rule-field">
+            <label class="form-label">🔑 关联主键列（自己备注主键）</label>
+            <select class="text-input multi-key-select" data-uid="${escapeHtml(t.uid)}">${headerOptions}</select>
+          </div>
+          ${
+            t.role === "fact"
+              ? `
+          <div class="rule-field">
+            <label class="form-label">周期列（period）</label>
+            <select class="text-input multi-period-select" data-uid="${escapeHtml(t.uid)}">${periodOptions}</select>
+          </div>`
+              : ""
+          }
+        </div>
+        <div class="multi-mapped-tags">${mappedTags || '<span class="metric-sub">将按上方主键列关联</span>'}</div>
+        `
+            : ""
+        }
+
+        ${
+          t.editingText
+            ? `
+        <div style="margin-top:8px;">
+          <textarea class="csv-textarea multi-raw-textarea" rows="4" data-uid="${escapeHtml(t.uid)}" placeholder="在此粘贴该表的 CSV 内容，然后点击【解析表头】">${escapeHtml(t.csvText)}</textarea>
+          <div style="margin-top:6px;display:flex;justify-content:flex-end;">
+            <button type="button" class="btn btn-primary btn-sm multi-parse-text-btn" data-uid="${escapeHtml(t.uid)}">解析表头与主键</button>
+          </div>
+        </div>`
+            : ""
+        }
+      </div>
+    `;
+    })
+    .join("");
+
+  container.querySelectorAll(".multi-remove-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.multiTables = state.multiTables.filter((item) => item.uid !== btn.dataset.uid);
+      document.getElementById("multiPreviewBox").classList.add("hidden");
+      renderMultiTablesList();
+    });
+  });
+
+  container.querySelectorAll(".multi-toggle-edit-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = state.multiTables.find((item) => item.uid === btn.dataset.uid);
+      if (target) {
+        target.editingText = !target.editingText;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-role-select").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      if (target) {
+        target.role = sel.value;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-key-select").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      if (target) target.joinKeyColumn = sel.value;
+    });
+  });
+
+  container.querySelectorAll(".multi-period-select").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      if (target) target.periodColumn = sel.value;
+    });
+  });
+
+  container.querySelectorAll(".multi-parse-text-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uid = btn.dataset.uid;
+      const target = state.multiTables.find((item) => item.uid === uid);
+      const ta = container.querySelector(`.multi-raw-textarea[data-uid="${uid}"]`);
+      if (!target || !ta) return;
+      const text = ta.value.trim();
+      if (!text) {
+        showToast("请先粘贴 CSV 内容", "error");
+        return;
+      }
+      try {
+        const resp = await fetch("/api/import-multi/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tableName: target.tableName, csvText: text }),
+        });
+        const info = await resp.json();
+        if (!resp.ok || !info.ok) throw new Error(info.error || "解析失败");
+        target.csvText = text;
+        target.headers = info.headers;
+        target.rowCount = info.rowCount;
+        target.role = info.suggestedRole;
+        target.joinKeyColumn = info.suggestedJoinKey;
+        target.periodColumn = info.suggestedPeriodColumn || "";
+        target.detectedMapping = info.detectedMapping || {};
+        target.editingText = false;
+        renderMultiTablesList();
+        showToast(`已解析「${target.tableName}」（${info.rowCount} 行）`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+}
+
+function buildMultiTablePayload() {
+  const validTables = state.multiTables.filter((t) => t.csvText && t.csvText.trim());
+  if (validTables.length === 0) {
+    throw new Error("请至少上传或粘贴 1 张有效的 CSV 表");
+  }
+  const joinInput = document.querySelector('input[name="multiJoinStrategy"]:checked');
+  const modeInput = document.querySelector('input[name="multiWriteMode"]:checked');
+  return {
+    tables: validTables.map((t) => ({
+      tableName: t.tableName,
+      csvText: t.csvText,
+      role: t.role,
+      joinKeyColumn: t.joinKeyColumn || undefined,
+      periodColumn: t.role === "fact" && t.periodColumn ? t.periodColumn : undefined,
+      aggregateDuplicates: true,
+    })),
+    joinStrategy: joinInput ? joinInput.value : "fact_left",
+    mode: modeInput ? modeInput.value : "upsert",
+  };
+}
+
+async function executeMultiTablePreview() {
+  const box = document.getElementById("multiPreviewBox");
+  const btn = document.getElementById("multiPreviewBtn");
+  btn.disabled = true;
+  try {
+    const payload = buildMultiTablePayload();
+    const resp = await fetch("/api/import-multi/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "关联预览失败");
+
+    const matchText =
+      data.matchRatePct !== null && data.matchRatePct !== undefined
+        ? ` · 主键关联命中率 <strong>${data.matchRatePct}%</strong>`
+        : "";
+    const warnHtml =
+      data.warnings && data.warnings.length > 0
+        ? `<div class="multi-preview-warns">⚠️ ${data.warnings.map(escapeHtml).join("<br/>⚠️ ")}</div>`
+        : "";
+
+    const rowsHtml = (data.previewRows || [])
+      .slice(0, 6)
+      .map(
+        (r) => `
+      <tr>
+        <td><code>${escapeHtml(r.id)}</code></td>
+        <td>${escapeHtml(r.name)}</td>
+        <td>${escapeHtml(r.owner)}</td>
+        <td>${escapeHtml(r.period)}</td>
+        <td class="num">${fmtWan(r.usage)} / ${fmtWan(r.outcome)}</td>
+        <td class="num">${r.submitted} / ${r.failed} / ${r.succeeded} / ${r.adopted}</td>
+      </tr>`
+      )
+      .join("");
+
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      <div class="multi-preview-head">
+        ✅ 预览成功：合并后 <strong>${data.mergedRowCount}</strong> 行（${data.uniqueEntities} 个主体${matchText}）
+      </div>
+      ${warnHtml}
+      <div class="table-wrap table-wrap-compact" style="max-height:180px;margin-top:6px;">
+        <table class="data-table data-table-compact">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>名称</th>
+              <th>负责人</th>
+              <th>周期</th>
+              <th class="num">消耗 / 产出</th>
+              <th class="num">发起/失败/成功/采纳</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml || '<tr><td colspan="6" class="empty-state">无预览行</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+    showToast("多表关联预览完成，请核对后点击确认导入！", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function executeMultiTableImport() {
+  const btn = document.getElementById("multiConfirmImportBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在关联并巡检...";
+  try {
+    const payload = buildMultiTablePayload();
+    const resp = await fetch("/api/import-multi", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "多表关联导入失败");
+
+    closeCsvModal();
+    appendChatMessage("agent", `🔗 [多表关联导入成功] ${data.message}`);
+    if (data.warnings && data.warnings.length > 0) {
+      appendChatMessage("agent", `⚠️ 关联提示：\n- ${data.warnings.join("\n- ")}`);
+    }
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "多表合并导入完成并已刷新巡检报告！");
+    } else {
+      await fetchDashboard();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📥 确认合并导入并巡检";
+  }
 }
 
 function handleCsvFileSelected(file) {
@@ -1192,15 +1599,44 @@ function initEvents() {
   document.getElementById("watchdogTestBtn").addEventListener("click", () => void runWatchdogDemo());
   document.getElementById("cleanMemoryBtn").addEventListener("click", () => void cleanExpiredMemories());
 
-  // CSV Modal Controls
+  // CSV Modal Controls (Single & Multi-Table)
   const dropzone = document.getElementById("csvDropzone");
   const fileInput = document.getElementById("csvFileInput");
+  const multiDropzone = document.getElementById("multiCsvDropzone");
+  const multiFileInput = document.getElementById("multiCsvFileInput");
+
   document.getElementById("csvImportOpenBtn").addEventListener("click", openCsvModal);
   document.getElementById("csvModalClose").addEventListener("click", closeCsvModal);
   document.getElementById("csvCancelBtn").addEventListener("click", closeCsvModal);
+  document.getElementById("csvTabSingleBtn").addEventListener("click", () => switchCsvModalTab("single"));
+  document.getElementById("csvTabMultiBtn").addEventListener("click", () => switchCsvModalTab("multi"));
   document.getElementById("csvConfirmImportBtn").addEventListener("click", () => void executeCsvImport());
+  document.getElementById("multiPreviewBtn").addEventListener("click", () => void executeMultiTablePreview());
+  document.getElementById("multiConfirmImportBtn").addEventListener("click", () => void executeMultiTableImport());
+  document.getElementById("multiLoadDemoBtn").addEventListener("click", () => void loadMultiTableThreeWayDemo());
+  document.getElementById("multiAddPasteBtn").addEventListener("click", addBlankManualMultiTable);
   document.getElementById("csvImportModal").addEventListener("click", (e) => {
     if (e.target.id === "csvImportModal") closeCsvModal();
+  });
+
+  multiDropzone.addEventListener("click", () => multiFileInput.click());
+  multiFileInput.addEventListener("change", (e) => {
+    if (e.target.files?.length) {
+      handleMultiCsvFilesSelected(e.target.files);
+      multiFileInput.value = "";
+    }
+  });
+  multiDropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    multiDropzone.classList.add("dragover");
+  });
+  multiDropzone.addEventListener("dragleave", () => multiDropzone.classList.remove("dragover"));
+  multiDropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    multiDropzone.classList.remove("dragover");
+    if (e.dataTransfer?.files?.length) {
+      handleMultiCsvFilesSelected(e.dataTransfer.files);
+    }
   });
 
   dropzone.addEventListener("click", () => fileInput.click());

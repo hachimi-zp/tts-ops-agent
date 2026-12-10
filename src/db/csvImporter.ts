@@ -11,7 +11,7 @@ export interface CsvImportResult {
   warnings: string[];
 }
 
-type CanonicalField =
+export type CanonicalField =
   | "id"
   | "name"
   | "owner"
@@ -23,7 +23,7 @@ type CanonicalField =
   | "succeeded"
   | "adopted";
 
-const HEADER_ALIASES: Record<CanonicalField, string[]> = {
+export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
   id: [
     "id",
     "account_id",
@@ -174,7 +174,7 @@ export const SAMPLE_CSV_TEMPLATE = buildSampleCsvTemplate();
 /**
  * 解析单行 RFC-4180 CSV（支持双引号包裹与字段内逗号）
  */
-function parseCsvLine(line: string): string[] {
+export function parseCsvLine(line: string): string[] {
   const fields: string[] = [];
   let current = "";
   let inQuotes = false;
@@ -205,7 +205,7 @@ function parseCsvLine(line: string): string[] {
   return fields;
 }
 
-function parseNonNegInt(raw: string | undefined): number {
+export function parseNonNegInt(raw: string | undefined): number {
   if (!raw) return 0;
   const cleaned = raw.replace(/[,\s_]/g, "");
   const num = Number(cleaned);
@@ -213,7 +213,7 @@ function parseNonNegInt(raw: string | undefined): number {
   return Math.round(num);
 }
 
-function resolveHeaderIndex(headers: string[]): Record<CanonicalField, number> {
+export function resolveHeaderIndex(headers: string[]): Record<CanonicalField, number> {
   const normalized = headers.map((h) => h.replace(/^\uFEFF/, "").trim().toLowerCase());
   const indexMap = {} as Record<CanonicalField, number>;
 

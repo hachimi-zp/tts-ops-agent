@@ -21,6 +21,12 @@ import {
   updateRuleThresholds,
 } from "../rules/ruleConfigService.js";
 import { buildSampleCsvTemplate, importUsageCsv } from "../db/csvImporter.js";
+import {
+  importMultiTables,
+  inspectCsvTableSchema,
+  previewMultiTableImport,
+  type MultiTableImportOptions,
+} from "../db/multiTableImporter.js";
 import { seedDatabase } from "../db/seed.js";
 import {
   handleFeishuCardCallback,
@@ -480,6 +486,44 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ...result,
           ack,
           message: `成功导入 ${result.importedRows} 行记录（${result.uniqueEntities} 个主体，周期：${result.periods.join("、")}），已自动派发巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-multi/inspect") {
+        const raw = await readRequestBody(req, 10 * 1024 * 1024);
+        const body = raw ? (JSON.parse(raw) as { csvText?: string; tableName?: string }) : {};
+        const csvText = (body.csvText || "").trim();
+        if (!csvText) {
+          sendJson(res, 400, { ok: false, error: "CSV 内容不能为空" });
+          return;
+        }
+        const inspected = inspectCsvTableSchema(csvText, body.tableName || "table.csv");
+        sendJson(res, 200, { ok: true, ...inspected });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-multi/preview") {
+        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const body = raw ? (JSON.parse(raw) as MultiTableImportOptions) : { tables: [] };
+        const preview = previewMultiTableImport(body);
+        sendJson(res, 200, { ok: true, ...preview });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-multi") {
+        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const body = raw ? (JSON.parse(raw) as MultiTableImportOptions) : { tables: [] };
+        const result = importMultiTables(body);
+        const ack = router.dispatchWeeklyInspection("manual");
+        const summaryMsg = result.dimensionOnlyUpdate
+          ? `维度表批量更新完成：已更新 ${result.updatedExistingRows} 条历史记录的主体名称/负责人，并派发重新巡检工单 ${ack.taskId}`
+          : `多表关联导入成功：共合并 ${result.tableSummaries.length} 张表，写入 ${result.importedRows} 行（${result.uniqueEntities} 个主体，周期：${result.periods.join("、")}），已自动派发巡检工单 ${ack.taskId}`;
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          ack,
+          message: summaryMsg,
         });
         return;
       }

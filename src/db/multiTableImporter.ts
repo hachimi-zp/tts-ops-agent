@@ -1,0 +1,726 @@
+import { getDb } from "./index.js";
+import {
+  HEADER_ALIASES,
+  parseCsvLine,
+  parseNonNegInt,
+  resolveHeaderIndex,
+  type CanonicalField,
+} from "./csvImporter.js";
+import { parseIsoWeek } from "../rules/weekUtils.js";
+
+export type MultiTableRole = "auto" | "dimension" | "fact";
+export type MultiTableJoinStrategy = "fact_left" | "inner";
+
+export interface MultiTableSourceInput {
+  tableName: string;
+  csvText: string;
+  role?: MultiTableRole;
+  joinKeyColumn?: string;
+  periodColumn?: string;
+  columnMapping?: Partial<Record<CanonicalField, string>>;
+  aggregateDuplicates?: boolean;
+}
+
+export interface MultiTableImportOptions {
+  tables: MultiTableSourceInput[];
+  joinStrategy?: MultiTableJoinStrategy;
+  mode?: "upsert" | "replace";
+}
+
+export interface InspectedCsvTable {
+  tableName: string;
+  headers: string[];
+  rowCount: number;
+  suggestedRole: "dimension" | "fact";
+  suggestedJoinKey: string;
+  suggestedPeriodColumn: string;
+  detectedMapping: Partial<Record<CanonicalField, string>>;
+  sampleRows: Array<Record<string, string>>;
+}
+
+export interface MergedUsageRecord {
+  id: string;
+  name: string;
+  owner: string;
+  period: string;
+  usage: number;
+  outcome: number;
+  submitted: number;
+  failed: number;
+  succeeded: number;
+  adopted: number;
+}
+
+export interface MultiTableSummaryItem {
+  tableName: string;
+  role: "dimension" | "fact";
+  joinKeyColumn: string;
+  periodColumn: string | null;
+  parsedRows: number;
+  mappedFields: CanonicalField[];
+}
+
+export interface MultiTablePreviewResult {
+  dimensionOnlyUpdate: boolean;
+  joinStrategy: MultiTableJoinStrategy;
+  tableSummaries: MultiTableSummaryItem[];
+  mergedRowCount: number;
+  uniqueEntities: number;
+  periods: string[];
+  matchedEntityCount: number;
+  matchRatePct: number | null;
+  unmatchedFactIds: string[];
+  unmatchedDimensionIds: string[];
+  previewRows: MergedUsageRecord[];
+  warnings: string[];
+}
+
+export interface MultiTableImportResult extends MultiTablePreviewResult {
+  mode: "upsert" | "replace";
+  importedRows: number;
+  updatedExistingRows: number;
+}
+
+const ALL_CANONICAL_FIELDS: CanonicalField[] = [
+  "id",
+  "name",
+  "owner",
+  "period",
+  "usage",
+  "outcome",
+  "submitted",
+  "failed",
+  "succeeded",
+  "adopted",
+];
+
+const NUMERIC_FIELDS: Array<
+  "usage" | "outcome" | "submitted" | "failed" | "succeeded" | "adopted"
+> = ["usage", "outcome", "submitted", "failed", "succeeded", "adopted"];
+
+function splitNonEmptyCsvLines(csvText: string): string[] {
+  return csvText
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+}
+
+function findHeaderColumnIndex(headers: string[], columnName: string): number {
+  const target = columnName.replace(/^\uFEFF/, "").trim().toLowerCase();
+  if (!target) return -1;
+  return headers.findIndex((h) => h.replace(/^\uFEFF/, "").trim().toLowerCase() === target);
+}
+
+/**
+ * 轻量探测单张 CSV 的表头、推荐主键、自动识别角色（维度表 vs 事实表）及前 3 行样例
+ */
+export function inspectCsvTableSchema(
+  csvText: string,
+  tableName = "table.csv"
+): InspectedCsvTable {
+  const lines = splitNonEmptyCsvLines(csvText);
+  if (lines.length < 1) {
+    throw new Error(`表「${tableName}」内容为空`);
+  }
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim());
+  if (headers.length === 0 || headers.every((h) => !h)) {
+    throw new Error(`表「${tableName}」未检测到有效表头`);
+  }
+
+  const colIdx = resolveHeaderIndex(headers);
+  const detectedMapping: Partial<Record<CanonicalField, string>> = {};
+  for (const field of ALL_CANONICAL_FIELDS) {
+    if (colIdx[field] >= 0) {
+      detectedMapping[field] = headers[colIdx[field]];
+    }
+  }
+
+  const suggestedJoinKey =
+    colIdx.id >= 0 ? headers[colIdx.id] : headers[0] || "";
+  const suggestedPeriodColumn =
+    colIdx.period >= 0 ? headers[colIdx.period] : "";
+  const suggestedRole: "dimension" | "fact" =
+    colIdx.period >= 0 ? "fact" : "dimension";
+
+  const sampleRows: Array<Record<string, string>> = [];
+  for (let i = 1; i < Math.min(lines.length, 4); i++) {
+    const cols = parseCsvLine(lines[i]);
+    const rowObj: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      rowObj[h] = cols[idx] ?? "";
+    });
+    sampleRows.push(rowObj);
+  }
+
+  return {
+    tableName,
+    headers,
+    rowCount: Math.max(0, lines.length - 1),
+    suggestedRole,
+    suggestedJoinKey,
+    suggestedPeriodColumn,
+    detectedMapping,
+    sampleRows,
+  };
+}
+
+interface ParsedTableBundle {
+  tableName: string;
+  role: "dimension" | "fact";
+  joinKeyHeader: string;
+  periodHeader: string | null;
+  presentFields: Set<CanonicalField>;
+  colIdx: Record<CanonicalField, number>;
+  aggregateDuplicates: boolean;
+  dataLines: string[];
+}
+
+function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
+  const tableName = source.tableName?.trim() || "未命名表.csv";
+  const lines = splitNonEmptyCsvLines(source.csvText || "");
+  if (lines.length < 2) {
+    throw new Error(`表「${tableName}」至少需要包含表头行和 1 行数据记录。`);
+  }
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim());
+  const colIdx = resolveHeaderIndex(headers);
+
+  // 应用显式字段映射覆盖
+  if (source.columnMapping) {
+    for (const field of ALL_CANONICAL_FIELDS) {
+      const mappedColName = source.columnMapping[field];
+      if (!mappedColName) continue;
+      const idx = findHeaderColumnIndex(headers, mappedColName);
+      if (idx === -1) {
+        throw new Error(
+          `表「${tableName}」找不到映射列「${mappedColName}」（用于字段 ${field}）。可用列：${headers.join(", ")}`
+        );
+      }
+      colIdx[field] = idx;
+    }
+  }
+
+  // 应用显式关联主键列备注
+  if (source.joinKeyColumn && source.joinKeyColumn.trim()) {
+    const idx = findHeaderColumnIndex(headers, source.joinKeyColumn);
+    if (idx === -1) {
+      throw new Error(
+        `表「${tableName}」找不到指定的主键列「${source.joinKeyColumn}」。可用列：${headers.join(", ")}`
+      );
+    }
+    colIdx.id = idx;
+  }
+
+  // 应用显式周期列备注
+  if (source.periodColumn && source.periodColumn.trim()) {
+    const idx = findHeaderColumnIndex(headers, source.periodColumn);
+    if (idx === -1) {
+      throw new Error(
+        `表「${tableName}」找不到指定的周期列「${source.periodColumn}」。可用列：${headers.join(", ")}`
+      );
+    }
+    colIdx.period = idx;
+  }
+
+  if (colIdx.id === -1) {
+    throw new Error(
+      `表「${tableName}」无法自动识别关联主键列（支持 ${HEADER_ALIASES.id.slice(0, 6).join("/")} 等），请手动指定该表的关联主键列。`
+    );
+  }
+
+  const resolvedRole: "dimension" | "fact" =
+    source.role === "dimension" || source.role === "fact"
+      ? source.role
+      : colIdx.period >= 0
+      ? "fact"
+      : "dimension";
+
+  if (resolvedRole === "fact" && colIdx.period === -1) {
+    throw new Error(
+      `表「${tableName}」被指定为事实指标表，但缺少周期列（如 period / week_label / 周次）。`
+    );
+  }
+
+  const presentFields = new Set<CanonicalField>();
+  for (const field of ALL_CANONICAL_FIELDS) {
+    if (colIdx[field] >= 0) {
+      presentFields.add(field);
+    }
+  }
+
+  return {
+    tableName,
+    role: resolvedRole,
+    joinKeyHeader: headers[colIdx.id],
+    periodHeader: colIdx.period >= 0 ? headers[colIdx.period] : null,
+    presentFields,
+    colIdx,
+    aggregateDuplicates: source.aggregateDuplicates !== false,
+    dataLines: lines.slice(1),
+  };
+}
+
+interface DimensionRecord {
+  canonicalId: string;
+  name?: string;
+  owner?: string;
+}
+
+interface FactAccumulator {
+  normId: string;
+  canonicalId: string;
+  period: string;
+  name?: string;
+  owner?: string;
+  usage: number;
+  outcome: number;
+  submitted: number;
+  failed: number;
+  succeeded: number;
+  adopted: number;
+}
+
+interface ComputedMultiTablePlan {
+  preview: MultiTablePreviewResult;
+  mergedRows: MergedUsageRecord[];
+  dimensionMap: Map<string, DimensionRecord>;
+}
+
+function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTablePlan {
+  if (!Array.isArray(options.tables) || options.tables.length === 0) {
+    throw new Error("请至少提供 1 张 CSV 表进行导入。");
+  }
+
+  const joinStrategy: MultiTableJoinStrategy =
+    options.joinStrategy === "inner" ? "inner" : "fact_left";
+
+  const bundles = options.tables.map(resolveTableBundle);
+  const warnings: string[] = [];
+  const tableSummaries: MultiTableSummaryItem[] = [];
+
+  const dimensionMap = new Map<string, DimensionRecord>();
+  const factMap = new Map<string, FactAccumulator>();
+
+  // 1. 解析维度表
+  for (const b of bundles.filter((item) => item.role === "dimension")) {
+    let parsedCount = 0;
+    for (let i = 0; i < b.dataLines.length; i++) {
+      const cols = parseCsvLine(b.dataLines[i]);
+      const rawId = (cols[b.colIdx.id] || "").trim();
+      if (!rawId) {
+        warnings.push(`维度表「${b.tableName}」第 ${i + 2} 行缺少主键值，已跳过`);
+        continue;
+      }
+      parsedCount++;
+      const normId = rawId.toLowerCase();
+      const existing = dimensionMap.get(normId) || { canonicalId: rawId };
+      if (b.colIdx.name >= 0 && cols[b.colIdx.name]?.trim()) {
+        existing.name = cols[b.colIdx.name].trim();
+      }
+      if (b.colIdx.owner >= 0 && cols[b.colIdx.owner]?.trim()) {
+        existing.owner = cols[b.colIdx.owner].trim();
+      }
+      dimensionMap.set(normId, existing);
+    }
+
+    tableSummaries.push({
+      tableName: b.tableName,
+      role: b.role,
+      joinKeyColumn: b.joinKeyHeader,
+      periodColumn: b.periodHeader,
+      parsedRows: parsedCount,
+      mappedFields: Array.from(b.presentFields),
+    });
+  }
+
+  // 2. 解析并合并所有事实表（先表内聚合，再跨表按存在字段合并，互不覆盖缺失列）
+  for (const b of bundles.filter((item) => item.role === "fact")) {
+    let parsedCount = 0;
+    const localRows = new Map<string, FactAccumulator>();
+
+    for (let i = 0; i < b.dataLines.length; i++) {
+      const cols = parseCsvLine(b.dataLines[i]);
+      const rawId = (cols[b.colIdx.id] || "").trim();
+      const period = (cols[b.colIdx.period] || "").trim();
+      if (!rawId || !period) {
+        warnings.push(`事实表「${b.tableName}」第 ${i + 2} 行缺少主键或周期字段，已跳过`);
+        continue;
+      }
+      if (!parseIsoWeek(period)) {
+        warnings.push(
+          `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${period}" 非标准 ISO 周次（YYYY-Www）`
+        );
+      }
+      parsedCount++;
+
+      const normId = rawId.toLowerCase();
+      const key = `${normId}::${period}`;
+      const existing = localRows.get(key);
+
+      const rowName = b.colIdx.name >= 0 ? cols[b.colIdx.name]?.trim() || undefined : undefined;
+      const rowOwner = b.colIdx.owner >= 0 ? cols[b.colIdx.owner]?.trim() || undefined : undefined;
+
+      const vals = {
+        usage: b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0,
+        outcome: b.colIdx.outcome >= 0 ? parseNonNegInt(cols[b.colIdx.outcome]) : 0,
+        submitted: b.colIdx.submitted >= 0 ? parseNonNegInt(cols[b.colIdx.submitted]) : 0,
+        failed: b.colIdx.failed >= 0 ? parseNonNegInt(cols[b.colIdx.failed]) : 0,
+        succeeded: b.colIdx.succeeded >= 0 ? parseNonNegInt(cols[b.colIdx.succeeded]) : 0,
+        adopted: b.colIdx.adopted >= 0 ? parseNonNegInt(cols[b.colIdx.adopted]) : 0,
+      };
+
+      if (!existing) {
+        localRows.set(key, {
+          normId,
+          canonicalId: rawId,
+          period,
+          name: rowName,
+          owner: rowOwner,
+          ...vals,
+        });
+      } else if (b.aggregateDuplicates) {
+        if (rowName) existing.name = rowName;
+        if (rowOwner) existing.owner = rowOwner;
+        for (const nf of NUMERIC_FIELDS) {
+          if (b.presentFields.has(nf)) {
+            existing[nf] += vals[nf];
+          }
+        }
+      } else {
+        localRows.set(key, {
+          normId,
+          canonicalId: rawId,
+          period,
+          name: rowName || existing.name,
+          owner: rowOwner || existing.owner,
+          ...vals,
+        });
+      }
+    }
+
+    // 将单表聚合结果增量并入全局 factMap（严格只写入本表存在的列）
+    for (const [key, local] of localRows.entries()) {
+      const globalRec = factMap.get(key);
+      if (!globalRec) {
+        factMap.set(key, { ...local });
+      } else {
+        if (b.presentFields.has("name") && local.name) globalRec.name = local.name;
+        if (b.presentFields.has("owner") && local.owner) globalRec.owner = local.owner;
+        for (const nf of NUMERIC_FIELDS) {
+          if (b.presentFields.has(nf)) {
+            if (b.aggregateDuplicates) {
+              globalRec[nf] += local[nf];
+            } else {
+              globalRec[nf] = local[nf];
+            }
+          }
+        }
+      }
+    }
+
+    tableSummaries.push({
+      tableName: b.tableName,
+      role: b.role,
+      joinKeyColumn: b.joinKeyHeader,
+      periodColumn: b.periodHeader,
+      parsedRows: parsedCount,
+      mappedFields: Array.from(b.presentFields),
+    });
+  }
+
+  // 3. 特殊场景：仅上传了维度表（用于按主键批量更新已有主体的名称 / 负责人）
+  if (factMap.size === 0 && dimensionMap.size > 0) {
+    const db = getDb();
+    const existingIdsRows = db
+      .prepare("SELECT DISTINCT id, name, owner FROM usage_metrics_weekly")
+      .all() as unknown as Array<{ id: string; name: string; owner: string }>;
+    const existingByNorm = new Map<string, { id: string; name: string; owner: string }>();
+    for (const r of existingIdsRows) {
+      existingByNorm.set(r.id.toLowerCase(), r);
+    }
+
+    const previewRows: MergedUsageRecord[] = [];
+    const unmatchedDimensionIds: string[] = [];
+    let matchedCount = 0;
+
+    for (const [normId, dim] of dimensionMap.entries()) {
+      const ex = existingByNorm.get(normId);
+      if (ex) {
+        matchedCount++;
+        previewRows.push({
+          id: ex.id,
+          name: dim.name || ex.name,
+          owner: dim.owner || ex.owner,
+          period: "(更新历史周期)",
+          usage: 0,
+          outcome: 0,
+          submitted: 0,
+          failed: 0,
+          succeeded: 0,
+          adopted: 0,
+        });
+      } else {
+        unmatchedDimensionIds.push(dim.canonicalId);
+      }
+    }
+
+    return {
+      dimensionMap,
+      mergedRows: [],
+      preview: {
+        dimensionOnlyUpdate: true,
+        joinStrategy,
+        tableSummaries,
+        mergedRowCount: matchedCount,
+        uniqueEntities: dimensionMap.size,
+        periods: [],
+        matchedEntityCount: matchedCount,
+        matchRatePct:
+          dimensionMap.size > 0
+            ? Number(((matchedCount / dimensionMap.size) * 100).toFixed(1))
+            : null,
+        unmatchedFactIds: [],
+        unmatchedDimensionIds: unmatchedDimensionIds.slice(0, 30),
+        previewRows: previewRows.slice(0, 10),
+        warnings: warnings.slice(0, 15),
+      },
+    };
+  }
+
+  // 4. 标准多表 Join：将事实表与维度表按归一化主键合并，并执行漏斗一致性校验
+  const hasDimensions = dimensionMap.size > 0;
+  const mergedRows: MergedUsageRecord[] = [];
+  const unmatchedFactIdSet = new Set<string>();
+  const matchedDimIdSet = new Set<string>();
+  const allFactNormIds = new Set<string>();
+
+  for (const fact of factMap.values()) {
+    allFactNormIds.add(fact.normId);
+    const dim = dimensionMap.get(fact.normId);
+
+    if (hasDimensions) {
+      if (dim) {
+        matchedDimIdSet.add(fact.normId);
+      } else {
+        unmatchedFactIdSet.add(fact.canonicalId);
+        if (joinStrategy === "inner") {
+          continue;
+        }
+      }
+    }
+
+    const finalId = dim?.canonicalId || fact.canonicalId;
+    const finalName = dim?.name || fact.name || finalId;
+    const finalOwner = dim?.owner || fact.owner || "未分配";
+
+    let submitted = fact.submitted;
+    let failed = fact.failed;
+    let succeeded = fact.succeeded;
+    let adopted = fact.adopted;
+
+    if (submitted > 0 && succeeded === 0 && failed <= submitted) {
+      succeeded = submitted - failed;
+    } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
+      submitted = succeeded + failed;
+    } else if (submitted > 0 && failed > submitted) {
+      warnings.push(
+        `合并记录 (${finalId}/${fact.period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
+      );
+      failed = submitted;
+      succeeded = 0;
+    } else if (submitted > 0 && failed + succeeded > submitted) {
+      const corrected = failed + succeeded;
+      warnings.push(
+        `合并记录 (${finalId}/${fact.period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已修正发起数为 ${corrected}`
+      );
+      submitted = corrected;
+    }
+
+    if (succeeded > 0 && adopted > succeeded) {
+      warnings.push(
+        `合并记录 (${finalId}/${fact.period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
+      );
+      adopted = succeeded;
+    } else if (submitted > 0 && succeeded === 0 && adopted > 0) {
+      warnings.push(
+        `合并记录 (${finalId}/${fact.period}) 成功数为 0 但采纳/下载数为 ${adopted}，已修正为 0`
+      );
+      adopted = 0;
+    }
+
+    mergedRows.push({
+      id: finalId,
+      name: finalName,
+      owner: finalOwner,
+      period: fact.period,
+      usage: fact.usage,
+      outcome: fact.outcome,
+      submitted,
+      failed,
+      succeeded,
+      adopted,
+    });
+  }
+
+  mergedRows.sort((a, b) => a.period.localeCompare(b.period) || a.id.localeCompare(b.id));
+
+  const unmatchedDimensionIds: string[] = [];
+  if (hasDimensions) {
+    for (const [normId, dim] of dimensionMap.entries()) {
+      if (!matchedDimIdSet.has(normId)) {
+        unmatchedDimensionIds.push(dim.canonicalId);
+      }
+    }
+  }
+
+  const uniqueEntities = new Set(mergedRows.map((r) => r.id)).size;
+  const periods = Array.from(new Set(mergedRows.map((r) => r.period))).sort();
+  const matchedEntityCount = hasDimensions ? matchedDimIdSet.size : uniqueEntities;
+  const matchRatePct =
+    hasDimensions && allFactNormIds.size > 0
+      ? Number(((matchedDimIdSet.size / allFactNormIds.size) * 100).toFixed(1))
+      : null;
+
+  if (unmatchedFactIdSet.size > 0) {
+    const sampleIds = Array.from(unmatchedFactIdSet).slice(0, 5).join("、");
+    warnings.push(
+      joinStrategy === "inner"
+        ? `严格内连接已过滤 ${unmatchedFactIdSet.size} 个未在维度表建档的 ID（如：${sampleIds}）`
+        : `事实表中有 ${unmatchedFactIdSet.size} 个 ID 未在维度表匹配到负责人（如：${sampleIds}），已自动标记为「未分配」`
+    );
+  }
+
+  return {
+    dimensionMap,
+    mergedRows,
+    preview: {
+      dimensionOnlyUpdate: false,
+      joinStrategy,
+      tableSummaries,
+      mergedRowCount: mergedRows.length,
+      uniqueEntities,
+      periods,
+      matchedEntityCount,
+      matchRatePct,
+      unmatchedFactIds: Array.from(unmatchedFactIdSet).slice(0, 30),
+      unmatchedDimensionIds: unmatchedDimensionIds.slice(0, 30),
+      previewRows: mergedRows.slice(0, 10),
+      warnings: warnings.slice(0, 15),
+    },
+  };
+}
+
+/**
+ * 多表关联预览（仅在内存中执行 Join 与校验，不写入 SQLite）
+ */
+export function previewMultiTableImport(
+  options: MultiTableImportOptions
+): MultiTablePreviewResult {
+  return buildMultiTablePlan(options).preview;
+}
+
+/**
+ * 执行多表关联并事务写入 SQLite `usage_metrics_weekly`（支持维度表单独更新已有主体）
+ */
+export function importMultiTables(
+  options: MultiTableImportOptions
+): MultiTableImportResult {
+  const mode: "upsert" | "replace" = options.mode === "replace" ? "replace" : "upsert";
+  const plan = buildMultiTablePlan(options);
+  const db = getDb();
+
+  // 分支 A：纯维度表批量更新已有历史记录的 name / owner
+  if (plan.preview.dimensionOnlyUpdate) {
+    const updateUsageNameOwner = db.prepare(`
+      UPDATE usage_metrics_weekly
+      SET name = COALESCE(?, name),
+          owner = COALESCE(?, owner)
+      WHERE LOWER(id) = ?
+    `);
+    const updateMemoryName = db.prepare(`
+      UPDATE memory_rules
+      SET target_name = ?
+      WHERE LOWER(target_id) = ?
+    `);
+
+    let updatedRows = 0;
+    db.exec("BEGIN TRANSACTION;");
+    try {
+      for (const [normId, dim] of plan.dimensionMap.entries()) {
+        const res = updateUsageNameOwner.run(dim.name ?? null, dim.owner ?? null, normId);
+        updatedRows += Number(res.changes);
+        if (dim.name) {
+          updateMemoryName.run(dim.name, normId);
+        }
+      }
+      db.exec("COMMIT;");
+    } catch (err) {
+      db.exec("ROLLBACK;");
+      throw err;
+    }
+
+    return {
+      ...plan.preview,
+      mode,
+      importedRows: 0,
+      updatedExistingRows: updatedRows,
+    };
+  }
+
+  // 分支 B：标准多表合并结果写入 usage_metrics_weekly
+  if (plan.mergedRows.length === 0) {
+    throw new Error("多表关联后有效记录数为 0，请检查各表主键列配置或连接策略。");
+  }
+
+  const upsertStmt = db.prepare(`
+    INSERT INTO usage_metrics_weekly (
+      id, name, owner, period,
+      usage, outcome,
+      submitted, failed, succeeded, adopted
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id, period) DO UPDATE SET
+      name = excluded.name,
+      owner = excluded.owner,
+      usage = excluded.usage,
+      outcome = excluded.outcome,
+      submitted = excluded.submitted,
+      failed = excluded.failed,
+      succeeded = excluded.succeeded,
+      adopted = excluded.adopted
+  `);
+
+  db.exec("BEGIN TRANSACTION;");
+  try {
+    if (mode === "replace") {
+      db.exec("DELETE FROM usage_metrics_weekly;");
+    }
+    for (const r of plan.mergedRows) {
+      upsertStmt.run(
+        r.id,
+        r.name,
+        r.owner,
+        r.period,
+        r.usage,
+        r.outcome,
+        r.submitted,
+        r.failed,
+        r.succeeded,
+        r.adopted
+      );
+    }
+    db.exec("COMMIT;");
+  } catch (err) {
+    db.exec("ROLLBACK;");
+    throw err;
+  }
+
+  return {
+    ...plan.preview,
+    mode,
+    importedRows: plan.mergedRows.length,
+    updatedExistingRows: 0,
+  };
+}

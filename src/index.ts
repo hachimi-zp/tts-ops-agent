@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import path from "node:path";
 import { getDb } from "./db/index.js";
 import { importUsageCsv } from "./db/csvImporter.js";
+import {
+  importMultiTables,
+  type MultiTableJoinStrategy,
+  type MultiTableSourceInput,
+} from "./db/multiTableImporter.js";
 import { OpsRouter } from "./agent/router.js";
 import { OpsWorker } from "./agent/worker.js";
 import { TaskWatchdog } from "./agent/watchdog.js";
@@ -217,6 +223,82 @@ function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
   }
 }
 
+function parseTableSpecArg(spec: string): { filePath: string; joinKeyColumn?: string } {
+  const lastColon = spec.lastIndexOf(":");
+  if (lastColon > 1) {
+    const after = spec.slice(lastColon + 1);
+    if (after && !after.includes("/") && !after.includes("\\")) {
+      return {
+        filePath: spec.slice(0, lastColon),
+        joinKeyColumn: after.trim(),
+      };
+    }
+  }
+  return { filePath: spec };
+}
+
+function runMultiCsvImportCommand(rawArgs: string[]): void {
+  if (rawArgs.length === 0) {
+    console.log(
+      "⚠️ 用法：npx tsx src/index.ts import-multi <表1.csv[:主键列]> <表2.csv[:主键列]> [表3.csv[:主键列] ...] [upsert|replace] [fact_left|inner]"
+    );
+    return;
+  }
+
+  let mode: "upsert" | "replace" = "upsert";
+  let joinStrategy: MultiTableJoinStrategy = "fact_left";
+  const tableSpecs: string[] = [];
+
+  for (const arg of rawArgs) {
+    if (arg === "upsert" || arg === "replace") {
+      mode = arg;
+    } else if (arg === "fact_left" || arg === "inner") {
+      joinStrategy = arg;
+    } else {
+      tableSpecs.push(arg);
+    }
+  }
+
+  if (tableSpecs.length === 0) {
+    console.log("⚠️ 请至少提供 1 个 CSV 文件路径。");
+    return;
+  }
+
+  const tables: MultiTableSourceInput[] = tableSpecs.map((spec) => {
+    const { filePath, joinKeyColumn } = parseTableSpecArg(spec);
+    const csvText = fs.readFileSync(filePath, "utf8");
+    return {
+      tableName: path.basename(filePath),
+      csvText,
+      joinKeyColumn,
+    };
+  });
+
+  const summary = importMultiTables({ tables, joinStrategy, mode });
+  console.log(`📥 多表关联导入完成（模式: ${summary.mode}，连接策略: ${summary.joinStrategy}）：`);
+  for (const t of summary.tableSummaries) {
+    console.log(
+      `   • 表 [${t.tableName}] 角色=${t.role} | 主键=${t.joinKeyColumn} | 解析=${t.parsedRows} 行 | 字段=${t.mappedFields.join(", ")}`
+    );
+  }
+  if (summary.dimensionOnlyUpdate) {
+    console.log(`   批量更新历史记录数 : ${summary.updatedExistingRows}`);
+  } else {
+    console.log(`   合并写入行数       : ${summary.importedRows}`);
+    console.log(`   覆盖主体数         : ${summary.uniqueEntities}`);
+    console.log(`   覆盖周期           : ${summary.periods.join(", ") || "-"}`);
+    if (summary.matchRatePct !== null) {
+      console.log(`   维度表关联命中率   : ${summary.matchRatePct}%`);
+    }
+  }
+  if (summary.warnings.length > 0) {
+    console.log("⚠️ 警告：");
+    for (const w of summary.warnings) {
+      console.log(`   - ${w}`);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const cmd = process.argv[2] || "inspect";
   const arg1 = process.argv[3];
@@ -231,6 +313,9 @@ async function main(): Promise<void> {
       break;
     case "import":
       runCsvImportCommand(arg1, arg2);
+      break;
+    case "import-multi":
+      runMultiCsvImportCommand(process.argv.slice(3));
       break;
     case "memory":
       await runMemoryCommand(arg1, arg2);
@@ -248,7 +333,8 @@ async function main(): Promise<void> {
       console.log("可用命令：");
       console.log("  npm run web                  # 启动本地 Web 交互控制台（支持多场景切换、阈值配置与 CSV 导入）");
       console.log("  npm run inspect              # 手动立即触发一次周期巡检并输出报告与沟通话术");
-      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入通用脱敏 CSV 数据");
+      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入单张脱敏 CSV 数据");
+      console.log("  npx tsx src/index.ts import-multi <表1.csv[:主键]> <表2.csv[:主键]> ... [upsert|replace]  # 多表按主键关联导入");
       console.log("  npm run chat                 # 进入自然语言对话模式（查漏斗/录宽限或干预记忆/触发巡检）");
       console.log("  npm run memory:list          # 查看当前所有生效的跨周期业务记忆");
       console.log("  npm run test:all             # 运行 TypeScript 检查与全部自动化测试套件");

@@ -224,58 +224,125 @@
     </section>
   </div>
 
-  <!-- Local CSV Import Modal -->
+  <!-- Local CSV Import Modal (Single-Table & Multi-Table Join) -->
   <div class="modal-backdrop hidden" id="csvImportModal">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>📥 本地 CSV 业务数据导入（支持通用及中英文表头）</h3>
+        <h3>📥 本地 CSV 业务数据导入（支持单表 / 多表主键关联）</h3>
         <button class="modal-close" id="csvModalClose" type="button">✕</button>
       </div>
       <div class="modal-body">
-        <div class="csv-top-bar">
-          <p class="form-hint" style="margin:0;">
-            数据仅写入本机 SQLite，<strong>不上传任何外部服务器</strong>。标准表头为 <code>id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted</code>，同时兼容中文及旧版列名（<code>ak_id/chars_used/video_views/bd_name</code>）。
-          </p>
-          <a class="btn btn-outline btn-sm" href="/api/import-template" download="ai_ops_funnel_template.csv">
-            📄 下载标准模板
-          </a>
+        <div class="import-mode-tabs">
+          <button class="filter-pill active" id="csvTabSingleBtn" type="button">📄 单表快速导入</button>
+          <button class="filter-pill" id="csvTabMultiBtn" type="button">🔗 多表关联导入（2张 / 3张 / N张表）</button>
         </div>
 
-        <div class="dropzone" id="csvDropzone">
-          <input type="file" id="csvFileInput" accept=".csv,text/csv" class="hidden-file-input" />
-          <div class="dropzone-icon">📂</div>
-          <div class="dropzone-title">将 CSV 文件拖拽到此处，或 <span class="dropzone-link">点击选择本地文件</span></div>
-          <div class="dropzone-sub" id="csvFileNameHint">未选择文件（也可以直接在下方文本框粘贴 CSV 内容）</div>
+        <!-- Mode A: Single Table -->
+        <div id="csvPaneSingle">
+          <div class="csv-top-bar">
+            <p class="form-hint" style="margin:0;">
+              数据仅写入本机 SQLite，<strong>不上传任何外部服务器</strong>。标准表头为 <code>id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted</code>，同时兼容中文及旧版列名（<code>ak_id/chars_used/video_views/bd_name</code>）。
+            </p>
+            <a class="btn btn-outline btn-sm" href="/api/import-template" download="ai_ops_funnel_template.csv">
+              📄 下载标准模板
+            </a>
+          </div>
+
+          <div class="dropzone" id="csvDropzone">
+            <input type="file" id="csvFileInput" accept=".csv,text/csv" class="hidden-file-input" />
+            <div class="dropzone-icon">📂</div>
+            <div class="dropzone-title">将 CSV 文件拖拽到此处，或 <span class="dropzone-link">点击选择本地文件</span></div>
+            <div class="dropzone-sub" id="csvFileNameHint">未选择文件（也可以直接在下方文本框粘贴 CSV 内容）</div>
+          </div>
+
+          <label class="form-label" for="csvPasteArea" style="margin-top:12px;">CSV 内容预览 / 直接粘贴</label>
+          <textarea
+            id="csvPasteArea"
+            class="csv-textarea"
+            rows="6"
+            placeholder="id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted&#10;cust_101,示例客户A,林晓峰,2026-W11,180000,12000,150,63,87,70"
+          ></textarea>
+
+          <div class="radio-group">
+            <label class="radio-card">
+              <input type="radio" name="csvMode" value="upsert" checked />
+              <div>
+                <strong>增量合并（推荐）</strong>
+                <span>按 ID + 周期覆盖更新，保留历史周期以便自动对比周环比变化</span>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="csvMode" value="replace" />
+              <div>
+                <strong>全量替换</strong>
+                <span>清空现有记录，仅使用本次导入的 CSV 数据重新巡检</span>
+              </div>
+            </label>
+          </div>
         </div>
 
-        <label class="form-label" for="csvPasteArea" style="margin-top:12px;">CSV 内容预览 / 直接粘贴</label>
-        <textarea
-          id="csvPasteArea"
-          class="csv-textarea"
-          rows="6"
-          placeholder="id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted&#10;cust_101,示例客户A,林晓峰,2026-W11,180000,12000,150,63,87,70"
-        ></textarea>
+        <!-- Mode B: Multi-Table Join (2 / 3 / N Tables) -->
+        <div id="csvPaneMulti" class="hidden">
+          <div class="csv-top-bar">
+            <p class="form-hint" style="margin:0;">
+              可一次上传 <strong>2 张、3 张或更多 CSV</strong>（如「客户+负责人表」+「制作漏斗表」+「算力/分发表」）。系统自动识别维度表与事实表，并允许为<strong>每张表独立备注关联主键列</strong>；同表多行明细自动 SUM 聚合。
+            </p>
+            <div class="multi-top-btns">
+              <button class="btn btn-outline btn-sm" id="multiLoadDemoBtn" type="button">🧪 加载 3 表关联示例</button>
+              <button class="btn btn-outline btn-sm" id="multiAddPasteBtn" type="button">＋ 手动粘贴一张表</button>
+            </div>
+          </div>
 
-        <div class="radio-group">
-          <label class="radio-card">
-            <input type="radio" name="csvMode" value="upsert" checked />
-            <div>
-              <strong>增量合并（推荐）</strong>
-              <span>按 ID + 周期覆盖更新，保留历史周期以便自动对比周环比变化</span>
-            </div>
-          </label>
-          <label class="radio-card">
-            <input type="radio" name="csvMode" value="replace" />
-            <div>
-              <strong>全量替换</strong>
-              <span>清空现有记录，仅使用本次导入的 CSV 数据重新巡检</span>
-            </div>
-          </label>
+          <div class="dropzone dropzone-compact" id="multiCsvDropzone">
+            <input type="file" id="multiCsvFileInput" accept=".csv,text/csv" multiple class="hidden-file-input" />
+            <div class="dropzone-title">📂 拖拽或 <span class="dropzone-link">一次选择多张 CSV 文件</span>（支持追加上传）</div>
+            <div class="dropzone-sub">例如同时选择：客户与BD表.csv + 制作漏斗表.csv + 算力消耗表.csv</div>
+          </div>
+
+          <div id="multiTablesList" class="multi-tables-list"></div>
+
+          <div class="radio-group" style="margin-top:10px;">
+            <label class="radio-card">
+              <input type="radio" name="multiJoinStrategy" value="fact_left" checked />
+              <div>
+                <strong>保留全部事实记录（fact_left，推荐）</strong>
+                <span>保留全部有制作/消耗数据的记录，未在客户表匹配到负责人的标为“未分配”并告警</span>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="multiJoinStrategy" value="inner" />
+              <div>
+                <strong>严格内连接（inner）</strong>
+                <span>仅导入维度表与事实表主键同时命中的记录，自动过滤未建档测试号</span>
+              </div>
+            </label>
+          </div>
+
+          <div class="radio-group" style="margin-top:8px;">
+            <label class="radio-card">
+              <input type="radio" name="multiWriteMode" value="upsert" checked />
+              <div>
+                <strong>增量合并写入（upsert）</strong>
+                <span>按合并后的 ID + 周期增量更新，保留历史周期</span>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="multiWriteMode" value="replace" />
+              <div>
+                <strong>全量替换写入（replace）</strong>
+                <span>清空旧数据，仅使用本次多表关联结果重新巡检</span>
+              </div>
+            </label>
+          </div>
+
+          <div id="multiPreviewBox" class="multi-preview-box hidden"></div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-outline" id="csvCancelBtn" type="button">取消</button>
+        <button class="btn btn-outline hidden" id="multiPreviewBtn" type="button">🔍 预览关联结果</button>
         <button class="btn btn-primary" id="csvConfirmImportBtn" type="button">📥 导入并立即巡检</button>
+        <button class="btn btn-primary hidden" id="multiConfirmImportBtn" type="button">📥 确认合并导入并巡检</button>
       </div>
     </div>
   </div>
