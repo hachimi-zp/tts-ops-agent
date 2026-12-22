@@ -1,12 +1,15 @@
 import { getDb } from "./index.js";
 import {
   HEADER_ALIASES,
+  cleanTextCell,
+  isBlankCsvLine,
   parseCsvLine,
   parseNonNegInt,
   resolveHeaderIndex,
+  trimTrailingEmptyHeaders,
   type CanonicalField,
 } from "./csvImporter.js";
-import { normalizePeriodLabel } from "../rules/weekUtils.js";
+import { inferPeriodFromFileName, normalizePeriodLabel } from "../rules/weekUtils.js";
 
 export type MultiTableRole = "auto" | "dimension" | "fact";
 export type MultiTableJoinStrategy = "fact_left" | "inner";
@@ -17,6 +20,7 @@ export interface MultiTableSourceInput {
   role?: MultiTableRole;
   joinKeyColumn?: string;
   periodColumn?: string;
+  defaultPeriod?: string;
   columnMapping?: Partial<Record<CanonicalField, string>>;
   aggregateDuplicates?: boolean;
 }
@@ -34,6 +38,8 @@ export interface InspectedCsvTable {
   suggestedRole: "dimension" | "fact";
   suggestedJoinKey: string;
   suggestedPeriodColumn: string;
+  suggestedDefaultPeriod?: string;
+  joinKeyWarning?: string;
   detectedMapping: Partial<Record<CanonicalField, string>>;
   sampleRows: Array<Record<string, string>>;
 }
@@ -105,7 +111,28 @@ function splitNonEmptyCsvLines(csvText: string): string[] {
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+    .filter((l) => !isBlankCsvLine(l));
+}
+
+function isLowQualityPlaceholderIdColumn(
+  dataLines: string[],
+  idColIdx: number,
+  nameColIdx: number
+): boolean {
+  if (idColIdx < 0 || nameColIdx < 0 || idColIdx === nameColIdx || dataLines.length === 0) {
+    return false;
+  }
+  const sampleN = Math.min(dataLines.length, 100);
+  let placeholderCount = 0;
+  const nameUniq = new Set<string>();
+  for (let i = 0; i < sampleN; i++) {
+    const cols = parseCsvLine(dataLines[i]);
+    const idVal = cleanTextCell(cols[idColIdx], "");
+    if (!idVal || idVal === "0" || idVal === "-") placeholderCount++;
+    const nVal = cleanTextCell(cols[nameColIdx], "");
+    if (nVal) nameUniq.add(nVal.toLowerCase());
+  }
+  return placeholderCount / sampleN >= 0.5 && nameUniq.size / sampleN >= 0.6;
 }
 
 function findHeaderColumnIndex(headers: string[], columnName: string): number {
@@ -126,12 +153,22 @@ export function inspectCsvTableSchema(
     throw new Error(`表「${tableName}」内容为空`);
   }
 
-  const headers = parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim());
+  const headers = trimTrailingEmptyHeaders(
+    parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim())
+  );
   if (headers.length === 0 || headers.every((h) => !h)) {
     throw new Error(`表「${tableName}」未检测到有效表头`);
   }
 
   const colIdx = resolveHeaderIndex(headers);
+  const dataLines = lines.slice(1);
+  let joinKeyWarning: string | undefined;
+
+  if (isLowQualityPlaceholderIdColumn(dataLines, colIdx.id, colIdx.name)) {
+    joinKeyWarning = `检测到「${headers[colIdx.id]}」列超过 50% 为占位值 0 或空值，已自动改荐高唯一性列「${headers[colIdx.name]}」作为关联主键`;
+    colIdx.id = colIdx.name;
+  }
+
   const detectedMapping: Partial<Record<CanonicalField, string>> = {};
   for (const field of ALL_CANONICAL_FIELDS) {
     if (colIdx[field] >= 0) {
@@ -139,12 +176,21 @@ export function inspectCsvTableSchema(
     }
   }
 
+  const hasMetrics = NUMERIC_FIELDS.some((f) => colIdx[f] >= 0);
   const suggestedJoinKey =
-    colIdx.id >= 0 ? headers[colIdx.id] : headers[0] || "";
+    colIdx.id >= 0
+      ? headers[colIdx.id]
+      : colIdx.name >= 0
+      ? headers[colIdx.name]
+      : headers[0] || "";
   const suggestedPeriodColumn =
     colIdx.period >= 0 ? headers[colIdx.period] : "";
+  const suggestedDefaultPeriod =
+    colIdx.period === -1 && hasMetrics
+      ? inferPeriodFromFileName(tableName) || undefined
+      : undefined;
   const suggestedRole: "dimension" | "fact" =
-    colIdx.period >= 0 ? "fact" : "dimension";
+    colIdx.period >= 0 || Boolean(suggestedDefaultPeriod) ? "fact" : "dimension";
 
   const sampleRows: Array<Record<string, string>> = [];
   for (let i = 1; i < Math.min(lines.length, 4); i++) {
@@ -163,6 +209,8 @@ export function inspectCsvTableSchema(
     suggestedRole,
     suggestedJoinKey,
     suggestedPeriodColumn,
+    suggestedDefaultPeriod,
+    joinKeyWarning,
     detectedMapping,
     sampleRows,
   };
@@ -173,6 +221,8 @@ interface ParsedTableBundle {
   role: "dimension" | "fact";
   joinKeyHeader: string;
   periodHeader: string | null;
+  defaultPeriod: string | null;
+  bundleWarnings: string[];
   presentFields: Set<CanonicalField>;
   colIdx: Record<CanonicalField, number>;
   aggregateDuplicates: boolean;
@@ -186,8 +236,12 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
     throw new Error(`表「${tableName}」至少需要包含表头行和 1 行数据记录。`);
   }
 
-  const headers = parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim());
+  const headers = trimTrailingEmptyHeaders(
+    parseCsvLine(lines[0]).map((h) => h.replace(/^\uFEFF/, "").trim())
+  );
   const colIdx = resolveHeaderIndex(headers);
+  const dataLines = lines.slice(1);
+  const bundleWarnings: string[] = [];
 
   // 应用显式字段映射覆盖
   if (source.columnMapping) {
@@ -205,14 +259,20 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
   }
 
   // 应用显式关联主键列备注
-  if (source.joinKeyColumn && source.joinKeyColumn.trim()) {
-    const idx = findHeaderColumnIndex(headers, source.joinKeyColumn);
+  const hasExplicitJoinKey = Boolean(source.joinKeyColumn && source.joinKeyColumn.trim());
+  if (hasExplicitJoinKey) {
+    const idx = findHeaderColumnIndex(headers, source.joinKeyColumn!);
     if (idx === -1) {
       throw new Error(
         `表「${tableName}」找不到指定的主键列「${source.joinKeyColumn}」。可用列：${headers.join(", ")}`
       );
     }
     colIdx.id = idx;
+  } else if (isLowQualityPlaceholderIdColumn(dataLines, colIdx.id, colIdx.name)) {
+    bundleWarnings.push(
+      `表「${tableName}」的「${headers[colIdx.id]}」列超过 50% 为占位值 0 或空值，已自动改用「${headers[colIdx.name]}」作为关联主键`
+    );
+    colIdx.id = colIdx.name;
   }
 
   // 应用显式周期列备注
@@ -226,22 +286,41 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
     colIdx.period = idx;
   }
 
+  if (colIdx.id === -1 && colIdx.name >= 0) {
+    colIdx.id = colIdx.name;
+    bundleWarnings.push(`表「${tableName}」未检测到独立 ID 列，已使用「${headers[colIdx.name]}」作为关联主键`);
+  }
+
   if (colIdx.id === -1) {
     throw new Error(
       `表「${tableName}」无法自动识别关联主键列（支持 ${HEADER_ALIASES.id.slice(0, 6).join("/")} 等），请手动指定该表的关联主键列。`
     );
   }
 
+  const hasMetrics = NUMERIC_FIELDS.some((f) => colIdx[f] >= 0);
+  let defaultPeriod: string | null = null;
+  if (colIdx.period === -1) {
+    if (source.defaultPeriod && source.defaultPeriod.trim()) {
+      defaultPeriod = normalizePeriodLabel(source.defaultPeriod.trim()).period;
+    } else if (hasMetrics && source.role !== "dimension") {
+      const inferred = inferPeriodFromFileName(tableName);
+      if (inferred) {
+        defaultPeriod = inferred;
+        bundleWarnings.push(`表「${tableName}」无周期列，已从表名自动推断周期「${inferred}」`);
+      }
+    }
+  }
+
   const resolvedRole: "dimension" | "fact" =
     source.role === "dimension" || source.role === "fact"
       ? source.role
-      : colIdx.period >= 0
+      : colIdx.period >= 0 || Boolean(defaultPeriod)
       ? "fact"
       : "dimension";
 
-  if (resolvedRole === "fact" && colIdx.period === -1) {
+  if (resolvedRole === "fact" && colIdx.period === -1 && !defaultPeriod) {
     throw new Error(
-      `表「${tableName}」被指定为事实指标表，但缺少周期列（如 period / week_label / 周次）。`
+      `表「${tableName}」被指定为事实指标表，但缺少周期列（如 period / week_label / 周次），且未提供 defaultPeriod。`
     );
   }
 
@@ -256,11 +335,13 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
     tableName,
     role: resolvedRole,
     joinKeyHeader: headers[colIdx.id],
-    periodHeader: colIdx.period >= 0 ? headers[colIdx.period] : null,
+    periodHeader: colIdx.period >= 0 ? headers[colIdx.period] : defaultPeriod ? `(默认:${defaultPeriod})` : null,
+    defaultPeriod,
+    bundleWarnings,
     presentFields,
     colIdx,
     aggregateDuplicates: source.aggregateDuplicates !== false,
-    dataLines: lines.slice(1),
+    dataLines,
   };
 }
 
@@ -302,29 +383,27 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
   const bundles = options.tables.map(resolveTableBundle);
   const warnings: string[] = [];
+  for (const b of bundles) {
+    warnings.push(...b.bundleWarnings);
+  }
   const tableSummaries: MultiTableSummaryItem[] = [];
 
   const dimensionMap = new Map<string, DimensionRecord>();
   const factMap = new Map<string, FactAccumulator>();
 
-  const cleanCell = (raw: string | undefined): string => {
-    const val = (raw || "").trim();
-    if (!val || /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN)$/i.test(val)) {
-      return "";
-    }
-    return val;
-  };
+  const cleanCell = (raw: string | undefined): string => cleanTextCell(raw, "");
 
   // 1. 解析维度表
   for (const b of bundles.filter((item) => item.role === "dimension")) {
     let parsedCount = 0;
+    let skippedDimRows = 0;
+    const skippedDimSamples: number[] = [];
     for (let i = 0; i < b.dataLines.length; i++) {
       const cols = parseCsvLine(b.dataLines[i]);
       const rawId = cleanCell(cols[b.colIdx.id]);
       if (!rawId) {
-        if (warnings.length < 25) {
-          warnings.push(`维度表「${b.tableName}」第 ${i + 2} 行缺少主键值，已跳过`);
-        }
+        skippedDimRows++;
+        if (skippedDimSamples.length < 3) skippedDimSamples.push(i + 2);
         continue;
       }
       parsedCount++;
@@ -337,6 +416,11 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       if (dimOwner) existing.owner = dimOwner;
       if (dimSegment) existing.segment = dimSegment;
       dimensionMap.set(normId, existing);
+    }
+    if (skippedDimRows > 0) {
+      warnings.push(
+        `维度表「${b.tableName}」共 ${skippedDimRows} 行缺少主键值已跳过（示例：第 ${skippedDimSamples.join("、")} 行）`
+      );
     }
 
     tableSummaries.push({
@@ -353,16 +437,18 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   let dateBucketedTotal = 0;
   for (const b of bundles.filter((item) => item.role === "fact")) {
     let parsedCount = 0;
+    let skippedFactRows = 0;
+    const skippedFactSamples: number[] = [];
     const localRows = new Map<string, FactAccumulator>();
 
     for (let i = 0; i < b.dataLines.length; i++) {
       const cols = parseCsvLine(b.dataLines[i]);
       const rawId = cleanCell(cols[b.colIdx.id]);
-      const rawPeriod = cleanCell(cols[b.colIdx.period]);
+      const rawPeriod =
+        b.colIdx.period >= 0 ? cleanCell(cols[b.colIdx.period]) : b.defaultPeriod || "";
       if (!rawId || !rawPeriod) {
-        if (warnings.length < 25) {
-          warnings.push(`事实表「${b.tableName}」第 ${i + 2} 行缺少主键或周期字段，已跳过`);
-        }
+        skippedFactRows++;
+        if (skippedFactSamples.length < 3) skippedFactSamples.push(i + 2);
         continue;
       }
       const normPeriod = normalizePeriodLabel(rawPeriod);
@@ -446,6 +532,12 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           }
         }
       }
+    }
+
+    if (skippedFactRows > 0) {
+      warnings.push(
+        `事实表「${b.tableName}」共 ${skippedFactRows} 行缺少主键或周期字段已跳过（示例：第 ${skippedFactSamples.join("、")} 行）`
+      );
     }
 
     tableSummaries.push({
@@ -554,7 +646,12 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     let succeeded = fact.succeeded;
     let adopted = fact.adopted;
 
-    if (submitted > 0 && succeeded === 0 && failed <= submitted) {
+    const hasExplicitFailedField = bundles.some(
+      (b) => b.role === "fact" && b.presentFields.has("failed")
+    );
+    if (submitted > 0 && !hasExplicitFailedField && succeeded > 0 && succeeded <= submitted) {
+      failed = submitted - succeeded;
+    } else if (submitted > 0 && succeeded === 0 && failed <= submitted) {
       succeeded = submitted - failed;
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;

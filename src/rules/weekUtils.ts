@@ -156,3 +156,34 @@ export function normalizePeriodLabel(rawPeriod: string): NormalizedPeriod {
 
   return { period: trimmed, convertedFromDate: false, isValidIsoWeek: false };
 }
+
+/**
+ * 从文件名或 Sheet 名中智能推断默认统计周期（如 机构明细_20261124-1003.xlsx -> 2026-W48，2026-11-23.xlsx -> 2026-W48）
+ */
+export function inferPeriodFromFileName(fileName: string): string | null {
+  const raw = String(fileName || "").trim();
+  if (!raw) return null;
+
+  // 1. 显式 ISO 周次（如 2026-W48 或 2026W48）
+  const weekMatch = /(\d{4})-?W(\d{1,2})/i.exec(raw);
+  if (weekMatch) {
+    const norm = normalizePeriodLabel(`${weekMatch[1]}-W${weekMatch[2]}`);
+    if (norm.isValidIsoWeek) return norm.period;
+  }
+
+  // 2. 分隔符日期（如 2026-11-23 / 2026_11_23 / 2026.11.23 / 2026年11月23日）
+  const sepMatch = /(20\d{2})[-_.年](\d{1,2})[-_.月](\d{1,2})/.exec(raw);
+  if (sepMatch) {
+    const norm = normalizePeriodLabel(`${sepMatch[1]}-${sepMatch[2]}-${sepMatch[3]}`);
+    if (norm.isValidIsoWeek) return norm.period;
+  }
+
+  // 3. 8 位紧凑日期（如 20261124）
+  const compactMatch = /(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)/.exec(raw);
+  if (compactMatch) {
+    const norm = normalizePeriodLabel(`${compactMatch[1]}${compactMatch[2]}${compactMatch[3]}`);
+    if (norm.isValidIsoWeek) return norm.period;
+  }
+
+  return null;
+}

@@ -1313,6 +1313,8 @@ async function addMultiTableFromText(tableName, csvText) {
       role: info.suggestedRole,
       joinKeyColumn: info.suggestedJoinKey,
       periodColumn: info.suggestedPeriodColumn || "",
+      defaultPeriod: info.suggestedDefaultPeriod || "",
+      joinKeyWarning: info.joinKeyWarning || "",
       detectedMapping: info.detectedMapping || {},
       customMapping: {},
       showMapping: false,
@@ -1325,17 +1327,33 @@ async function addMultiTableFromText(tableName, csvText) {
   }
 }
 
+function stripExcelBlankCsvLines(text) {
+  const rawLines = String(text || "").split(/\r?\n/);
+  const kept = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    if (!/^[\s,"']*$/.test(rawLines[i])) {
+      kept.push(rawLines[i]);
+    }
+  }
+  return kept.join("\n");
+}
+
 async function readCsvFileSmartBrowser(file) {
   const buf = await file.arrayBuffer();
   const bytes = new Uint8Array(buf);
+  let text = "";
+  let encoding = "utf-8";
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    return { text: new TextDecoder("utf-8").decode(bytes.subarray(3)), encoding: "utf-8" };
+    text = new TextDecoder("utf-8").decode(bytes.subarray(3));
+  } else {
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      text = new TextDecoder("gb18030").decode(bytes);
+      encoding = "gb18030";
+    }
   }
-  try {
-    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), encoding: "utf-8" };
-  } catch {
-    return { text: new TextDecoder("gb18030").decode(bytes), encoding: "gb18030" };
-  }
+  return { text: stripExcelBlankCsvLines(text), encoding };
 }
 
 async function arrayBufferToBase64(buf) {
@@ -1371,7 +1389,10 @@ function handleMultiCsvFilesSelected(fileList) {
           let loaded = 0;
           let skippedSummary = 0;
           for (const s of sheets) {
-            if (!s.csvText || !s.csvText.trim()) continue;
+            if (!s.csvText || !s.csvText.trim() || s.rowCount === 0) {
+              skippedSummary++;
+              continue;
+            }
             // 若单文件 Sheet 较多（>4），优先加载能识别出主键列的业务表，跳过纯汇总透视表避免干扰
             if (sheets.length > 4 && s.inspected && !s.inspected.suggestedJoinKey) {
               skippedSummary++;
@@ -1387,6 +1408,8 @@ function handleMultiCsvFilesSelected(fileList) {
                 role: s.inspected.suggestedRole || "auto",
                 joinKeyColumn: s.inspected.suggestedJoinKey || "",
                 periodColumn: s.inspected.suggestedPeriodColumn || "",
+                defaultPeriod: s.inspected.suggestedDefaultPeriod || "",
+                joinKeyWarning: s.inspected.joinKeyWarning || "",
                 detectedMapping: s.inspected.detectedMapping || {},
                 customMapping: {},
                 showMapping: false,
@@ -1581,10 +1604,19 @@ function renderMultiTablesList() {
           <div class="rule-field">
             <label class="form-label">周期列（period / 日期）</label>
             <select class="text-input multi-period-select" data-uid="${escapeHtml(t.uid)}">${periodOptions}</select>
-          </div>`
+          </div>
+          ${
+            !t.periodColumn
+              ? `<div class="rule-field">
+                  <label class="form-label">默认周期（无周期列时使用）</label>
+                  <input type="text" class="text-input multi-defperiod-input" data-uid="${escapeHtml(t.uid)}" value="${escapeHtml(t.defaultPeriod || "")}" placeholder="如 2026-W48 或 2026-11-24" />
+                 </div>`
+              : ""
+          }`
               : ""
           }
         </div>
+        ${t.joinKeyWarning ? `<div class="secondary-risk-pill" style="margin-bottom:6px;">⚠️ ${escapeHtml(t.joinKeyWarning)}</div>` : ""}
         <div class="multi-mapped-tags">${mappedTags || '<span class="metric-sub">将按上方主键列关联</span>'}</div>
         ${customMappingHtml}
         `
@@ -1670,7 +1702,17 @@ function renderMultiTablesList() {
   container.querySelectorAll(".multi-period-select").forEach((sel) => {
     sel.addEventListener("change", () => {
       const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
-      if (target) target.periodColumn = sel.value;
+      if (target) {
+        target.periodColumn = sel.value;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-defperiod-input").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const target = state.multiTables.find((item) => item.uid === inp.dataset.uid);
+      if (target) target.defaultPeriod = inp.value.trim();
     });
   });
 
@@ -1699,6 +1741,8 @@ function renderMultiTablesList() {
         target.role = info.suggestedRole;
         target.joinKeyColumn = info.suggestedJoinKey;
         target.periodColumn = info.suggestedPeriodColumn || "";
+        target.defaultPeriod = info.suggestedDefaultPeriod || "";
+        target.joinKeyWarning = info.joinKeyWarning || "";
         target.detectedMapping = info.detectedMapping || {};
         target.editingText = false;
         renderMultiTablesList();
@@ -1724,6 +1768,7 @@ function buildMultiTablePayload() {
       role: t.role,
       joinKeyColumn: t.joinKeyColumn || undefined,
       periodColumn: t.role === "fact" && t.periodColumn ? t.periodColumn : undefined,
+      defaultPeriod: t.role === "fact" && !t.periodColumn && t.defaultPeriod ? t.defaultPeriod : undefined,
       columnMapping:
         t.customMapping && Object.keys(t.customMapping).length > 0 ? t.customMapping : undefined,
       aggregateDuplicates: true,

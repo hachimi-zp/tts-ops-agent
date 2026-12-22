@@ -1,5 +1,5 @@
 import { getDb } from "./index.js";
-import { normalizePeriodLabel } from "../rules/weekUtils.js";
+import { inferPeriodFromFileName, normalizePeriodLabel } from "../rules/weekUtils.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
 import type { DomainProfile } from "../types.js";
 
@@ -36,12 +36,15 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "uid",
     "ak_id",
     "ak",
+    "ak1",
+    "ak拟用名",
     "客户id",
     "用户id",
     "用户uid",
     "账号id",
     "账号uid",
     "租户id",
+    "组织id",
     "主体id",
     "客户ak",
     "客户编号",
@@ -57,8 +60,17 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "user_name",
     "username",
     "customer",
+    "mcn",
     "客户名",
     "客户名称",
+    "业务方名称",
+    "业务方",
+    "机构名称",
+    "机构",
+    "机构绑定对应名称",
+    "公司名称",
+    "企业名称",
+    "主体名称",
     "用户名",
     "用户名称",
     "租户名称",
@@ -76,8 +88,12 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "客户经理",
     "客户成功经理",
     "对接bd",
+    "认领bd",
+    "负责bd",
+    "归属bd",
     "对接人",
     "销售",
+    "商务",
   ],
   segment: [
     "segment",
@@ -97,6 +113,10 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "消费会员类型",
     "用户类型",
     "是否付费",
+    "是否头部达人",
+    "机构角色",
+    "账号角色",
+    "api状态",
   ],
   period: [
     "period",
@@ -127,6 +147,11 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "资源消耗",
     "消耗字符",
     "字符消耗",
+    "字符数",
+    "求和项:字符数",
+    "总字符数",
+    "合成字符数",
+    "消费字符数",
     "积分消耗",
     "消耗积分",
     "实际消耗积分",
@@ -146,7 +171,12 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "业务产出",
     "有效分发",
     "分发量",
+    "日均分发量",
+    "总分发量",
+    "分发数",
     "播放量",
+    "阅读量",
+    "曝光量",
     "视频分发",
     "业务完成量",
   ],
@@ -166,6 +196,13 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "提交任务数",
     "当日提交任务数",
     "总任务数",
+    "tts合成任务量",
+    "求和项:tts合成任务量",
+    "合成任务量",
+    "任务量",
+    "调用量",
+    "调用次数",
+    "请求次数",
   ],
   failed: [
     "failed",
@@ -206,6 +243,9 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "导出数",
     "成片下载数",
     "确认数",
+    "日均发文量",
+    "发文量",
+    "发布量",
   ],
 };
 
@@ -261,9 +301,32 @@ export function parseCsvLine(line: string): string[] {
   return fields;
 }
 
+export function isBlankCsvLine(line: string): boolean {
+  return /^[\s,"']*$/.test(line);
+}
+
+export function trimTrailingEmptyHeaders(headers: string[]): string[] {
+  let end = headers.length;
+  while (end > 0 && !headers[end - 1].trim()) {
+    end--;
+  }
+  return headers.slice(0, end);
+}
+
+export function cleanTextCell(raw: string | undefined, fallback = ""): string {
+  const val = (raw || "").trim().replace(/^'+/, "").trim();
+  if (
+    !val ||
+    /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN|\(空白\)|\(blank\))$/i.test(val)
+  ) {
+    return fallback;
+  }
+  return val;
+}
+
 export function parseNonNegInt(raw: string | undefined): number {
   if (!raw) return 0;
-  const cleaned = raw.replace(/[,\s_]/g, "");
+  const cleaned = raw.replace(/^'+/, "").replace(/[,\s_]/g, "");
   const num = Number(cleaned);
   if (!Number.isFinite(num) || num < 0) return 0;
   return Math.round(num);
@@ -282,46 +345,93 @@ export function resolveHeaderIndex(headers: string[]): Record<CanonicalField, nu
   return indexMap;
 }
 
+export interface CsvImportOptions {
+  defaultPeriod?: string;
+  sourceName?: string;
+}
+
 /**
  * 将本地导出的脱敏 CSV 数据导入 SQLite `usage_metrics_weekly` 表
- * 支持通用表头与旧版表头（ak_id/chars_used/video_views/bd_name 等）自动映射。
+ * 支持通用表头、Excel 空白尾行过滤、文件名周期推断与自然日期自动归桶。
  */
 export function importUsageCsv(
   csvText: string,
-  mode: "upsert" | "replace" = "upsert"
+  mode: "upsert" | "replace" = "upsert",
+  options?: CsvImportOptions
 ): CsvImportResult {
   const lines = csvText
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+    .filter((l) => !isBlankCsvLine(l));
 
   if (lines.length < 2) {
     throw new Error("CSV 至少需要包含表头行和 1 行数据记录。");
   }
 
-  const headers = parseCsvLine(lines[0]);
+  const headers = trimTrailingEmptyHeaders(parseCsvLine(lines[0]));
   const colIdx = resolveHeaderIndex(headers);
 
-  const requiredFields: CanonicalField[] = ["id", "period"];
-  const missing = requiredFields.filter((f) => colIdx[f] === -1);
-  if (missing.length > 0) {
-    throw new Error(
-      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 id(客户/用户ID) 与 period(周期/日期)。`
-    );
+  const hasMetricCol =
+    colIdx.usage >= 0 ||
+    colIdx.outcome >= 0 ||
+    colIdx.submitted >= 0 ||
+    colIdx.failed >= 0 ||
+    colIdx.succeeded >= 0 ||
+    colIdx.adopted >= 0;
+
+  let fallbackPeriod = "";
+  if (colIdx.period === -1) {
+    const candidate =
+      options?.defaultPeriod?.trim() ||
+      (hasMetricCol && options?.sourceName ? inferPeriodFromFileName(options.sourceName) || "" : "");
+    if (candidate) {
+      fallbackPeriod = normalizePeriodLabel(candidate).period;
+    }
   }
 
   const warnings: string[] = [];
-  if (colIdx.name === -1) {
-    warnings.push("未检测到名称列（name/user_name/客户名称），已自动使用 ID 作为默认展示名");
-  }
-  const cleanTextCell = (raw: string | undefined, fallback: string): string => {
-    const val = (raw || "").trim();
-    if (!val || /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN)$/i.test(val)) {
-      return fallback;
+
+  // 若自动识别出的 id 列（如 ak）在前 100 行中 >=50% 为占位值 "0"/空，且存在高唯一性 name 列（如 机构名称），则自动回退用 name 列作为 id
+  if (colIdx.id >= 0 && colIdx.name >= 0 && colIdx.id !== colIdx.name) {
+    const sampleN = Math.min(lines.length - 1, 100);
+    let zeroOrEmpty = 0;
+    const nameUniq = new Set<string>();
+    for (let s = 1; s <= sampleN; s++) {
+      const sc = parseCsvLine(lines[s]);
+      const idVal = cleanTextCell(sc[colIdx.id], "");
+      if (!idVal || idVal === "0" || idVal === "-") zeroOrEmpty++;
+      const nVal = cleanTextCell(sc[colIdx.name], "");
+      if (nVal) nameUniq.add(nVal.toLowerCase());
     }
-    return val;
-  };
+    if (sampleN > 0 && zeroOrEmpty / sampleN >= 0.5 && nameUniq.size / sampleN >= 0.6) {
+      warnings.push(
+        `检测到「${headers[colIdx.id]}」列超过 50% 为占位值 0 或空值，已自动改用高唯一性列「${headers[colIdx.name]}」作为主体唯一标识`
+      );
+      colIdx.id = colIdx.name;
+    }
+  }
+
+  if (colIdx.id === -1 && colIdx.name >= 0 && hasMetricCol) {
+    warnings.push(`未检测到独立 ID 列，已自动使用「${headers[colIdx.name]}」作为主体唯一标识`);
+    colIdx.id = colIdx.name;
+  }
+
+  const missing: string[] = [];
+  if (colIdx.id === -1) missing.push("id");
+  if (colIdx.period === -1 && !fallbackPeriod) missing.push("period");
+  if (missing.length > 0) {
+    throw new Error(
+      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 id(客户/用户ID) 与 period(周期/日期)，或通过文件名/参数指定默认周期。`
+    );
+  }
+
+  if (colIdx.period === -1 && fallbackPeriod) {
+    warnings.push(`表内缺少周期列，已使用默认/文件名推断周期「${fallbackPeriod}」`);
+  }
+  if (colIdx.name === -1) {
+    warnings.push("未检测到名称列（name/user_name/机构名称），已自动使用 ID 作为默认展示名");
+  }
   let dateBucketedCount = 0;
   const aggregatedMap = new Map<
     string,
@@ -345,7 +455,8 @@ export function importUsageCsv(
     const entityId = cleanTextCell(cols[colIdx.id], "");
     const entityName =
       colIdx.name >= 0 ? cleanTextCell(cols[colIdx.name], entityId) : entityId;
-    const rawPeriod = cleanTextCell(cols[colIdx.period], "");
+    const rawPeriod =
+      colIdx.period >= 0 ? cleanTextCell(cols[colIdx.period], "") : fallbackPeriod;
 
     if (!entityId || !rawPeriod) {
       if (warnings.length < 20) {

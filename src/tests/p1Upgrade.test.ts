@@ -91,7 +91,23 @@ async function runP1UpgradeTests(): Promise<void> {
     });
     assert.equal(importRes.importedRows, 6, "3 个客户 × 2 周应合并写入 6 条记录");
     assert.equal(importRes.uniqueEntities, 3);
-    console.log("   ✅ P1-1 通过：多 Sheet .xlsx 解析与异名主键跨表合并 100% 准确！\n");
+
+    // 额外回归：Excel 空白逗号尾行过滤、高比例 ak="0" 伪主键保护、文件名周期推断与 (空白) 清洗
+    const { inspectCsvTableSchema } = await import("../db/multiTableImporter.js");
+    const noisyCsv = [
+      "机构名称,BD,日均分发量,ak,,",
+      "机构甲,刘黎黎,450000,0,,",
+      "机构乙,(空白),320000,0,,",
+      "机构丙,杨倩,180000,org_c,,",
+      ",,,,,",
+      ",,,,,",
+    ].join("\n");
+    const noisyInspected = inspectCsvTableSchema(noisyCsv, "机构明细_20261124-1003.xlsx");
+    assert.equal(noisyInspected.rowCount, 3, "空白逗号尾行必须被过滤");
+    assert.equal(noisyInspected.headers.length, 4, "末尾空列头必须被裁掉");
+    assert.equal(noisyInspected.suggestedJoinKey, "机构名称", "高比例 0 占位 ak 列应回退推荐 机构名称");
+    assert.equal(noisyInspected.suggestedDefaultPeriod, "2026-W48", "应从文件名 20261124 推断周期 2026-W48");
+    console.log("   ✅ P1-1 通过：多 Sheet .xlsx 解析、异名主键合并与真实大表清洗规则 100% 准确！\n");
 
     // =========================================================================
     // P1-2: 客群分层差异化阈值 + 周环比突变预警

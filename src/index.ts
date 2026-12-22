@@ -229,7 +229,7 @@ function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
   const [rawFile, sheetName] = csvFilePath.split("#");
   const loaded = loadTableSpecAsCsv(rawFile, sheetName);
   const mode = modeArg === "replace" ? "replace" : "upsert";
-  const summary = importUsageCsv(loaded.text, mode);
+  const summary = importUsageCsv(loaded.text, mode, { sourceName: loaded.label });
   console.log(`📥 数据导入完成（来源: ${loaded.label}，模式: ${summary.mode}）：`);
   console.log(`   导入行数 : ${summary.importedRows}`);
   console.log(`   覆盖周期 : ${summary.periods.join(", ") || "-"}`);
@@ -291,7 +291,7 @@ function runMultiCsvImportCommand(rawArgs: string[]): void {
       // 若指定 .xlsx 且未限定 #Sheet，则自动拆分所有非空 Sheet 作为独立表参与关联
       const sheets = readXlsxFile(filePath);
       for (const s of sheets) {
-        if (!s.csvText.trim()) continue;
+        if (s.rows.length < 2 || !s.csvText.trim()) continue;
         tables.push({
           tableName: `${path.basename(filePath)}#${s.name}`,
           csvText: s.csvText,

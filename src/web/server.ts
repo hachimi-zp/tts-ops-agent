@@ -530,7 +530,12 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       if (method === "POST" && pathname === "/api/import-csv") {
         const raw = await readRequestBody(req);
         const body = raw
-          ? (JSON.parse(raw) as { csvText?: string; mode?: "upsert" | "replace" })
+          ? (JSON.parse(raw) as {
+              csvText?: string;
+              mode?: "upsert" | "replace";
+              defaultPeriod?: string;
+              sourceName?: string;
+            })
           : {};
         const csvText = (body.csvText || "").trim();
         if (!csvText) {
@@ -538,7 +543,10 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           return;
         }
         const mode = body.mode === "replace" ? "replace" : "upsert";
-        const result = importUsageCsv(csvText, mode);
+        const result = importUsageCsv(csvText, mode, {
+          defaultPeriod: body.defaultPeriod,
+          sourceName: body.sourceName,
+        });
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
