@@ -4,6 +4,7 @@ import { stdin as input, stdout as output } from "node:process";
 import path from "node:path";
 import { getDb } from "./db/index.js";
 import { importUsageCsv } from "./db/csvImporter.js";
+import { readCsvFileSmart } from "./db/textDecoder.js";
 import {
   importMultiTables,
   type MultiTableJoinStrategy,
@@ -208,10 +209,10 @@ function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
     console.log("⚠️ 用法：npx tsx src/index.ts import <CSV文件路径> [upsert|replace]");
     return;
   }
-  const csvText = fs.readFileSync(csvFilePath, "utf8");
+  const decoded = readCsvFileSmart(csvFilePath);
   const mode = modeArg === "replace" ? "replace" : "upsert";
-  const summary = importUsageCsv(csvText, mode);
-  console.log(`📥 CSV 导入完成（模式: ${summary.mode}）：`);
+  const summary = importUsageCsv(decoded.text, mode);
+  console.log(`📥 CSV 导入完成（模式: ${summary.mode}，自动识别编码: ${decoded.encoding}）：`);
   console.log(`   导入行数 : ${summary.importedRows}`);
   console.log(`   覆盖周期 : ${summary.periods.join(", ") || "-"}`);
   console.log(`   覆盖主体 : ${summary.uniqueEntities} 个`);
@@ -266,10 +267,10 @@ function runMultiCsvImportCommand(rawArgs: string[]): void {
 
   const tables: MultiTableSourceInput[] = tableSpecs.map((spec) => {
     const { filePath, joinKeyColumn } = parseTableSpecArg(spec);
-    const csvText = fs.readFileSync(filePath, "utf8");
+    const decoded = readCsvFileSmart(filePath);
     return {
       tableName: path.basename(filePath),
-      csvText,
+      csvText: decoded.text,
       joinKeyColumn,
     };
   });

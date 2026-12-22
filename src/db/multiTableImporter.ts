@@ -6,7 +6,7 @@ import {
   resolveHeaderIndex,
   type CanonicalField,
 } from "./csvImporter.js";
-import { parseIsoWeek } from "../rules/weekUtils.js";
+import { normalizePeriodLabel } from "../rules/weekUtils.js";
 
 export type MultiTableRole = "auto" | "dimension" | "fact";
 export type MultiTableJoinStrategy = "fact_left" | "inner";
@@ -336,6 +336,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   }
 
   // 2. 解析并合并所有事实表（先表内聚合，再跨表按存在字段合并，互不覆盖缺失列）
+  let dateBucketedTotal = 0;
   for (const b of bundles.filter((item) => item.role === "fact")) {
     let parsedCount = 0;
     const localRows = new Map<string, FactAccumulator>();
@@ -343,14 +344,18 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     for (let i = 0; i < b.dataLines.length; i++) {
       const cols = parseCsvLine(b.dataLines[i]);
       const rawId = (cols[b.colIdx.id] || "").trim();
-      const period = (cols[b.colIdx.period] || "").trim();
-      if (!rawId || !period) {
+      const rawPeriod = (cols[b.colIdx.period] || "").trim();
+      if (!rawId || !rawPeriod) {
         warnings.push(`事实表「${b.tableName}」第 ${i + 2} 行缺少主键或周期字段，已跳过`);
         continue;
       }
-      if (!parseIsoWeek(period)) {
+      const normPeriod = normalizePeriodLabel(rawPeriod);
+      const period = normPeriod.period;
+      if (normPeriod.convertedFromDate) {
+        dateBucketedTotal++;
+      } else if (!normPeriod.isValidIsoWeek) {
         warnings.push(
-          `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${period}" 非标准 ISO 周次（YYYY-Www）`
+          `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式`
         );
       }
       parsedCount++;
@@ -428,6 +433,10 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       parsedRows: parsedCount,
       mappedFields: Array.from(b.presentFields),
     });
+  }
+
+  if (dateBucketedTotal > 0) {
+    warnings.unshift(`已自动将 ${dateBucketedTotal} 行自然日期归桶为标准 ISO 周次并按同周聚合`);
   }
 
   // 3. 特殊场景：仅上传了维度表（用于按主键批量更新已有主体的名称 / 负责人）

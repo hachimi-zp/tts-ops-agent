@@ -212,6 +212,14 @@ export function initSchema(db: DatabaseSync): void {
       profile_json TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS import_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      join_strategy TEXT NOT NULL DEFAULT 'fact_left',
+      tables_config_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateLegacyUsageTable(db);

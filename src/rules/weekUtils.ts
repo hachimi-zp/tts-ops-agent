@@ -80,3 +80,79 @@ export function isNextIsoWeek(prevWeek: string, currWeek: string): boolean {
   if (!prevRange || !currRange) return false;
   return currRange.startUtcMs - prevRange.startUtcMs === MS_PER_WEEK;
 }
+
+export interface NormalizedPeriod {
+  period: string;
+  convertedFromDate: boolean;
+  isValidIsoWeek: boolean;
+}
+
+function buildValidUtcDateMs(year: number, month: number, day: number): number | null {
+  if (year < 1970 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const ms = Date.UTC(year, month - 1, day);
+  const d = new Date(ms);
+  if (
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * 将周期字段标准化为 ISO 周次（YYYY-Www）：
+ * - 已是 YYYY-Www / YYYY-Ww 直接规范补零；
+ * - 支持自然日期（YYYY-MM-DD、YYYY/M/D、YYYY.M.D、YYYY年M月D日、YYYYMMDD、ISO 时间戳）自动归桶至对应 ISO 周。
+ */
+export function normalizePeriodLabel(rawPeriod: string): NormalizedPeriod {
+  const trimmed = String(rawPeriod || "").trim();
+  if (!trimmed) {
+    return { period: "", convertedFromDate: false, isValidIsoWeek: false };
+  }
+
+  // 1. 标准或单数字 ISO 周次（如 2026-W10 或 2026-W5）
+  const looseWeek = /^(\d{4})-?W(\d{1,2})$/i.exec(trimmed);
+  if (looseWeek) {
+    const formatted = `${looseWeek[1]}-W${looseWeek[2].padStart(2, "0")}`;
+    if (parseIsoWeek(formatted)) {
+      return { period: formatted, convertedFromDate: false, isValidIsoWeek: true };
+    }
+  }
+
+  // 2. 分隔符日期（含可选时间部分）：2026-03-08 / 2026/3/8 / 2026.03.08 / 2026年3月8日
+  const sepDate =
+    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[T\s].*)?$/.exec(trimmed);
+  if (sepDate) {
+    const ms = buildValidUtcDateMs(Number(sepDate[1]), Number(sepDate[2]), Number(sepDate[3]));
+    if (ms !== null) {
+      return {
+        period: utcMsToIsoWeek(ms),
+        convertedFromDate: true,
+        isValidIsoWeek: true,
+      };
+    }
+  }
+
+  // 3. 8 位紧凑日期：20260308
+  const compactDate = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+  if (compactDate) {
+    const ms = buildValidUtcDateMs(
+      Number(compactDate[1]),
+      Number(compactDate[2]),
+      Number(compactDate[3])
+    );
+    if (ms !== null) {
+      return {
+        period: utcMsToIsoWeek(ms),
+        convertedFromDate: true,
+        isValidIsoWeek: true,
+      };
+    }
+  }
+
+  return { period: trimmed, convertedFromDate: false, isValidIsoWeek: false };
+}

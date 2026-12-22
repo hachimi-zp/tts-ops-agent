@@ -295,8 +295,17 @@
 
           <div class="dropzone dropzone-compact" id="multiCsvDropzone">
             <input type="file" id="multiCsvFileInput" accept=".csv,text/csv" multiple class="hidden-file-input" />
-            <div class="dropzone-title">📂 拖拽或 <span class="dropzone-link">一次选择多张 CSV 文件</span>（支持追加上传）</div>
+            <div class="dropzone-title">📂 拖拽或 <span class="dropzone-link">一次选择多张 CSV 文件</span>（自动识别 UTF-8 / GBK 与自然日期）</div>
             <div class="dropzone-sub">例如同时选择：客户与BD表.csv + 制作漏斗表.csv + 算力消耗表.csv</div>
+          </div>
+
+          <div class="multi-template-bar" id="multiTemplateBar">
+            <select id="multiTemplateSelect" class="text-input" style="max-width:240px;">
+              <option value="">（选择已保存的字段映射模板）</option>
+            </select>
+            <button class="btn btn-outline btn-sm" id="multiApplyTemplateBtn" type="button">⚡ 套用模板</button>
+            <button class="btn btn-outline btn-sm" id="multiSaveTemplateBtn" type="button">💾 保存当前映射为模板</button>
+            <button class="btn btn-danger-ghost" id="multiDeleteTemplateBtn" type="button">删除模板</button>
           </div>
 
           <div id="multiTablesList" class="multi-tables-list"></div>
@@ -518,6 +527,20 @@
         <button class="btn btn-feishu" id="feishuConfirmPushBtn" type="button">立即推送异常摘要卡片</button>
       </div>
     </div>
+  </div>
+
+  <!-- Entity Diagnostic Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="entityDrawerBackdrop">
+    <aside class="detail-drawer" id="entityDrawer" aria-label="主体趋势与诊断详情">
+      <div class="modal-header">
+        <div>
+          <h3 id="drawerEntityTitle">主体诊断详情</h3>
+          <div class="metric-sub" id="drawerEntitySub">--</div>
+        </div>
+        <button class="modal-close" id="drawerCloseBtn" type="button">✕</button>
+      </div>
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
   </div>
 
   <!-- Toast Container -->

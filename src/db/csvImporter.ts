@@ -1,5 +1,5 @@
 import { getDb } from "./index.js";
-import { parseIsoWeek } from "../rules/weekUtils.js";
+import { normalizePeriodLabel } from "../rules/weekUtils.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
 import type { DomainProfile } from "../types.js";
 
@@ -256,33 +256,41 @@ export function importUsageCsv(
   }
 
   const warnings: string[] = [];
-  const parsedRows: Array<{
-    id: string;
-    name: string;
-    owner: string;
-    period: string;
-    usage: number;
-    outcome: number;
-    submitted: number;
-    failed: number;
-    succeeded: number;
-    adopted: number;
-  }> = [];
+  let dateBucketedCount = 0;
+  const aggregatedMap = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      owner: string;
+      period: string;
+      usage: number;
+      outcome: number;
+      submitted: number;
+      failed: number;
+      succeeded: number;
+      adopted: number;
+    }
+  >();
 
   for (let i = 1; i < lines.length; i++) {
     const cols = parseCsvLine(lines[i]);
     const entityId = (cols[colIdx.id] || "").trim();
     const entityName = (cols[colIdx.name] || "").trim();
-    const period = (cols[colIdx.period] || "").trim();
+    const rawPeriod = (cols[colIdx.period] || "").trim();
 
-    if (!entityId || !entityName || !period) {
+    if (!entityId || !entityName || !rawPeriod) {
       warnings.push(`第 ${i + 1} 行缺少必填标识字段，已自动跳过`);
       continue;
     }
 
-    if (!parseIsoWeek(period)) {
+    const normPeriod = normalizePeriodLabel(rawPeriod);
+    const period = normPeriod.period;
+    if (normPeriod.convertedFromDate) {
+      dateBucketedCount++;
+    } else if (!normPeriod.isValidIsoWeek) {
       warnings.push(
-        `第 ${i + 1} 行 (${entityId}) 周期 "${period}" 非标准 ISO 周次格式（YYYY-Www），可能影响周环比与连续周计算`
+        `第 ${i + 1} 行 (${entityId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式，可能影响周环比与连续周计算`
       );
     }
 
@@ -328,19 +336,39 @@ export function importUsageCsv(
       );
     }
 
-    parsedRows.push({
-      id: entityId,
-      name: entityName,
-      owner,
-      period,
-      usage,
-      outcome,
-      submitted,
-      failed,
-      succeeded,
-      adopted: safeAdopted,
-    });
+    const rowKey = `${entityId.toLowerCase()}::${period}`;
+    const existing = aggregatedMap.get(rowKey);
+    if (!existing) {
+      aggregatedMap.set(rowKey, {
+        id: entityId,
+        name: entityName,
+        owner,
+        period,
+        usage,
+        outcome,
+        submitted,
+        failed,
+        succeeded,
+        adopted: safeAdopted,
+      });
+    } else {
+      // 同主体同周期多条日明细自动 SUM 汇总
+      existing.name = entityName || existing.name;
+      existing.owner = owner !== "未分配" ? owner : existing.owner;
+      existing.usage += usage;
+      existing.outcome += outcome;
+      existing.submitted += submitted;
+      existing.failed += failed;
+      existing.succeeded += succeeded;
+      existing.adopted += safeAdopted;
+    }
   }
+
+  if (dateBucketedCount > 0) {
+    warnings.unshift(`已自动将 ${dateBucketedCount} 行自然日期归桶为标准 ISO 周次（同周记录已自动聚合汇总）`);
+  }
+
+  const parsedRows = Array.from(aggregatedMap.values());
 
   if (parsedRows.length === 0) {
     throw new Error("CSV 中未解析出任何有效数据行，请检查格式。");

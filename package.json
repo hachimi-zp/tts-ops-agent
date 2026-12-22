@@ -1,7 +1,8 @@
 {
   "name": "tts-ops-agent",
-  "version": "0.6.0",
-  "description": "通用 AI 产品全链路漏斗监测与成本治理 Agent（多表主键关联导入 + 通用 Schema + 多行业场景模板 + Tool Calling + 飞书双向闭环）",
+  "version": "0.7.0",
+  "license": "MIT",
+  "description": "通用 AI 产品全链路漏斗监测与成本治理 Agent（多表关联/GBK/日期归桶 + 趋势诊断抽屉 + 多行业模板 + Tool Calling + 飞书双向闭环）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",
@@ -16,7 +17,8 @@
     "test:v04": "tsx src/tests/v04Upgrade.test.ts",
     "test:generalization": "tsx src/tests/generalization.test.ts",
     "test:multitable": "tsx src/tests/multiTableImport.test.ts",
-    "test:all": "npm run typecheck && npm run test:memory && npm run test:funnel && npm run test:reliability && npm run test:v04 && npm run test:generalization && npm run test:multitable",
+    "test:http": "tsx src/tests/httpApi.test.ts",
+    "test:all": "npm run typecheck && npm run test:memory && npm run test:funnel && npm run test:reliability && npm run test:v04 && npm run test:generalization && npm run test:multitable && npm run test:http",
     "daemon": "tsx src/index.ts daemon",
     "watchdog:test": "tsx src/index.ts watchdog-test",
     "typecheck": "tsc --noEmit"

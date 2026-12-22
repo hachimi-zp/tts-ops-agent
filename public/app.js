@@ -4,7 +4,8 @@ const state = {
   scriptsViewMode: "auto", // "auto" | "cards" | "llm"
   selectedPresetId: "general_ai_api",
   csvModalTab: "single", // "single" | "multi"
-  multiTables: [], // Array<{ uid, tableName, csvText, headers, rowCount, role, joinKeyColumn, periodColumn, detectedMapping, editingText }>
+  multiTables: [],
+  importTemplates: [],
   pollingTimer: null,
 };
 
@@ -316,7 +317,7 @@ function renderEntityTable() {
           ? `<div class="secondary-risk-pill" title="${escapeHtml(secondaryNotes.join("；"))}">⚠️ +${secondaryNotes.length} 项并发风险</div>`
           : "";
       return `
-      <tr>
+      <tr class="clickable-row" data-entity-id="${escapeHtml(c.id)}" title="点击查看近 4 期趋势图与快捷记忆操作">
         <td>
           <div class="customer-name">${escapeHtml(c.name)}</div>
           <span class="ak-code">${escapeHtml(c.id)}</span>
@@ -345,6 +346,257 @@ function renderEntityTable() {
     `;
     })
     .join("");
+
+  tbody.querySelectorAll(".clickable-row").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const entityId = tr.dataset.entityId;
+      if (entityId) openEntityDrawer(entityId);
+    });
+  });
+}
+
+function buildDualLineTrendSvg(points, seriesA, seriesB, formatVal) {
+  const width = 460;
+  const height = 148;
+  const padL = 42;
+  const padR = 16;
+  const padT = 16;
+  const padB = 28;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  if (!points || points.length === 0) {
+    return '<div class="empty-state" style="padding:16px;">暂无历史走势数据</div>';
+  }
+
+  const allVals = [
+    ...points.map((p) => Number(p[seriesA.key] || 0)),
+    ...points.map((p) => Number(p[seriesB.key] || 0)),
+  ];
+  const maxVal = Math.max(seriesA.fixedMax || 0, ...allVals, 1);
+
+  const xOf = (idx) =>
+    points.length === 1 ? padL + plotW / 2 : padL + (idx / (points.length - 1)) * plotW;
+  const yOf = (val) => padT + plotH - (val / maxVal) * plotH;
+
+  const polyOf = (key) =>
+    points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(Number(p[key] || 0)).toFixed(1)}`).join(" ");
+
+  const gridLines = [0, 0.5, 1]
+    .map((ratio) => {
+      const y = (padT + plotH * (1 - ratio)).toFixed(1);
+      const label = formatVal(maxVal * ratio);
+      return `<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="3,3" />
+              <text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" font-size="10" fill="#94a3b8">${escapeHtml(label)}</text>`;
+    })
+    .join("");
+
+  const xLabels = points
+    .map(
+      (p, i) =>
+        `<text x="${xOf(i).toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(
+          p.period
+        )}</text>`
+    )
+    .join("");
+
+  const dotsOf = (key, color) =>
+    points
+      .map((p, i) => {
+        const val = Number(p[key] || 0);
+        const cx = xOf(i).toFixed(1);
+        const cy = yOf(val).toFixed(1);
+        return `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${color}" stroke="#fff" stroke-width="1.5">
+                  <title>${escapeHtml(p.period)}: ${escapeHtml(formatVal(val))}</title>
+                </circle>`;
+      })
+      .join("");
+
+  return `
+    <div class="svg-chart-legend">
+      <span><i style="background:${seriesA.color}"></i>${escapeHtml(seriesA.label)}</span>
+      <span><i style="background:${seriesB.color}"></i>${escapeHtml(seriesB.label)}</span>
+    </div>
+    <svg viewBox="0 0 ${width} ${height}" class="trend-svg" role="img">
+      ${gridLines}
+      ${xLabels}
+      <polyline fill="none" stroke="${seriesA.color}" stroke-width="2.2" points="${polyOf(seriesA.key)}" />
+      <polyline fill="none" stroke="${seriesB.color}" stroke-width="2.2" points="${polyOf(seriesB.key)}" />
+      ${dotsOf(seriesA.key, seriesA.color)}
+      ${dotsOf(seriesB.key, seriesB.color)}
+    </svg>
+  `;
+}
+
+function openEntityDrawer(entityId) {
+  const list = state.dashboard?.evaluations || [];
+  const entity = list.find((e) => e.id === entityId);
+  if (!entity) return;
+
+  const d = getDomain();
+  document.getElementById("drawerEntityTitle").textContent = `${entity.name}`;
+  document.getElementById("drawerEntitySub").textContent =
+    `${d.idLabel}: ${entity.id} · ${d.ownerLabel}: ${entity.owner} · 最新周期: ${entity.latest_period}`;
+
+  const histPoints = (entity.history || []).slice(-8).map((h) => ({
+    period: h.period,
+    usage: h.usage,
+    outcome: h.outcome,
+    submitted: h.submitted,
+    failed: h.failed,
+    succeeded: h.succeeded,
+    adopted: h.adopted,
+    failure_rate: h.submitted > 0 ? Number(((h.failed / h.submitted) * 100).toFixed(1)) : 0,
+    adoption_rate: h.succeeded > 0 ? Number(((h.adopted / h.succeeded) * 100).toFixed(1)) : 0,
+  }));
+
+  const funnelSvg = buildDualLineTrendSvg(
+    histPoints,
+    { key: "failure_rate", label: "失败率 (%)", color: "#dc2626", fixedMax: 100 },
+    { key: "adoption_rate", label: `${d.adoptionRateLabel} (%)`, color: "#2563eb", fixedMax: 100 },
+    (v) => `${Math.round(v)}%`
+  );
+
+  const usageSvg = buildDualLineTrendSvg(
+    histPoints,
+    { key: "usage", label: `${d.usageLabel} (${d.usageUnit})`, color: "#7c3aed" },
+    { key: "outcome", label: `${d.outcomeLabel} (${d.outcomeUnit})`, color: "#059669" },
+    (v) => fmtWan(Math.round(v))
+  );
+
+  const activeMemsHtml =
+    entity.active_memory_rules && entity.active_memory_rules.length > 0
+      ? entity.active_memory_rules
+          .map(
+            (m) =>
+              `<div class="drawer-mem-item">
+                <strong>#${m.id} [${m.rule_type === "intervention_watch" ? "🩺 干预复测" : "🟣 宽限防误杀"}]</strong>
+                <span>至 ${escapeHtml(m.valid_until)}</span>
+                <div class="metric-sub">${escapeHtml(m.reason)}</div>
+              </div>`
+          )
+          .join("")
+      : '<div class="metric-sub">当前暂无生效记忆规则</div>';
+
+  const histTableRows = [...histPoints]
+    .reverse()
+    .map(
+      (h) => `
+      <tr>
+        <td><code>${escapeHtml(h.period)}</code></td>
+        <td class="num">${h.failure_rate}% (${h.failed}/${h.submitted})</td>
+        <td class="num">${h.adoption_rate}% (${h.adopted}/${h.succeeded})</td>
+        <td class="num">${fmtWan(h.usage)} / ${fmtWan(h.outcome)}</td>
+      </tr>`
+    )
+    .join("");
+
+  const body = document.getElementById("drawerBody");
+  body.innerHTML = `
+    <div class="drawer-section">
+      <div class="drawer-tier-row">
+        ${getTierBadge(entity.effective_tier)}
+        ${(entity.risk_tags || [])
+          .map((tag) => `<span class="secondary-risk-pill">${escapeHtml(tag)}</span>`)
+          .join("")}
+      </div>
+      <p class="drawer-action-box">${escapeHtml(entity.recommended_action)}</p>
+    </div>
+
+    <div class="drawer-section">
+      <h4>📈 漏斗健康趋势（失败率 vs ${escapeHtml(d.adoptionRateLabel)}）</h4>
+      ${funnelSvg}
+    </div>
+
+    <div class="drawer-section">
+      <h4>📊 资源与产出趋势（${escapeHtml(d.usageLabel)} vs ${escapeHtml(d.outcomeLabel)}）</h4>
+      ${usageSvg}
+    </div>
+
+    <div class="drawer-section">
+      <h4>🗂️ 历史周期明细</h4>
+      <table class="data-table data-table-compact">
+        <thead>
+          <tr>
+            <th>周期</th>
+            <th class="num">失败率</th>
+            <th class="num">${escapeHtml(d.adoptionRateLabel)}</th>
+            <th class="num">消耗 / 产出</th>
+          </tr>
+        </thead>
+        <tbody>${histTableRows}</tbody>
+      </table>
+    </div>
+
+    <div class="drawer-section">
+      <h4>🧠 当前生效记忆 & 快捷录入</h4>
+      ${activeMemsHtml}
+      <form id="drawerQuickMemForm" class="drawer-mem-form">
+        <div class="rules-form-grid">
+          <div class="rule-field">
+            <label class="form-label">记忆类型</label>
+            <select id="drawerMemType" class="text-input">
+              <option value="intervention_watch" ${
+                entity.raw_tier === "高失败预警" || entity.raw_tier === "低采纳预警" ? "selected" : ""
+              }>🩺 干预复测观察 (intervention_watch)</option>
+              <option value="grace_period" ${
+                entity.raw_tier === "建议关停" || entity.raw_tier === "空耗预警" ? "selected" : ""
+              }>🟣 宽限期防误杀 (grace_period)</option>
+            </select>
+          </div>
+          <div class="rule-field">
+            <label class="form-label">观察周数</label>
+            <input type="number" id="drawerMemWeeks" class="text-input" value="2" min="1" max="12" />
+          </div>
+        </div>
+        <div class="rule-field" style="margin-top:8px;">
+          <label class="form-label">业务备注 / 排查动作</label>
+          <input type="text" id="drawerMemReason" class="text-input" placeholder="例如：已联系研发排查限流并向客户同步新版文档，观察2周" />
+        </div>
+        <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <button type="submit" class="btn btn-primary btn-sm">💾 写入记忆并刷新分级</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.getElementById("drawerQuickMemForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const reason = document.getElementById("drawerMemReason").value.trim();
+    if (!reason) {
+      showToast("请填写业务备注或排查动作", "error");
+      return;
+    }
+    const ruleType = document.getElementById("drawerMemType").value;
+    const weeks = Number(document.getElementById("drawerMemWeeks").value) || 2;
+    try {
+      const resp = await fetch("/api/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_id: entity.id,
+          target_name: entity.name,
+          rule_type: ruleType,
+          weeks,
+          reason,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || "写入记忆失败");
+      showToast(data.message, "success");
+      appendChatMessage("agent", `🧠 [详情抽屉快捷录入] ${data.message}`);
+      await fetchDashboard();
+      openEntityDrawer(entity.id);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  document.getElementById("entityDrawerBackdrop").classList.remove("hidden");
+}
+
+function closeEntityDrawer() {
+  document.getElementById("entityDrawerBackdrop").classList.add("hidden");
 }
 
 function renderWeeklyReport() {
@@ -830,7 +1082,135 @@ function switchCsvModalTab(tab) {
   document.getElementById("multiPreviewBtn").classList.toggle("hidden", !isMulti);
   document.getElementById("multiConfirmImportBtn").classList.toggle("hidden", !isMulti);
   if (isMulti) {
+    void fetchImportTemplates();
     renderMultiTablesList();
+  }
+}
+
+async function fetchImportTemplates() {
+  try {
+    const resp = await fetch("/api/import-templates");
+    const data = await resp.json();
+    if (resp.ok && data.ok) {
+      state.importTemplates = data.templates || [];
+      renderImportTemplatesSelect();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function renderImportTemplatesSelect() {
+  const sel = document.getElementById("multiTemplateSelect");
+  if (!sel) return;
+  const prevVal = sel.value;
+  sel.innerHTML =
+    `<option value="">（选择已保存的字段映射模板 · 共 ${state.importTemplates.length} 套）</option>` +
+    state.importTemplates
+      .map(
+        (tpl) =>
+          `<option value="${tpl.id}">${escapeHtml(tpl.name)}（${tpl.tables.length} 张表 · ${tpl.joinStrategy}）</option>`
+      )
+      .join("");
+  if (prevVal && state.importTemplates.some((t) => String(t.id) === prevVal)) {
+    sel.value = prevVal;
+  }
+}
+
+async function saveCurrentMultiTemplate() {
+  const validTables = state.multiTables.filter((t) => t.headers && t.headers.length > 0);
+  if (validTables.length === 0) {
+    showToast("请先添加并解析至少 1 张表再保存模板", "error");
+    return;
+  }
+  const name = window.prompt("请为这套多表主键与字段映射方案命名：", "每周多表标准映射");
+  if (!name || !name.trim()) return;
+  const joinInput = document.querySelector('input[name="multiJoinStrategy"]:checked');
+  try {
+    const resp = await fetch("/api/import-templates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: name.trim(),
+        joinStrategy: joinInput ? joinInput.value : "fact_left",
+        tables: validTables.map((t) => ({
+          tableName: t.tableName,
+          role: t.role,
+          joinKeyColumn: t.joinKeyColumn || undefined,
+          periodColumn: t.periodColumn || undefined,
+          columnMapping: t.customMapping && Object.keys(t.customMapping).length > 0 ? t.customMapping : undefined,
+        })),
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "保存模板失败");
+    await fetchImportTemplates();
+    document.getElementById("multiTemplateSelect").value = String(data.template.id);
+    showToast(data.message, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function applySelectedMultiTemplate() {
+  const sel = document.getElementById("multiTemplateSelect");
+  const tplId = Number(sel?.value);
+  const tpl = state.importTemplates.find((t) => t.id === tplId);
+  if (!tpl) {
+    showToast("请先选择一套已保存的映射模板", "error");
+    return;
+  }
+  if (state.multiTables.length === 0) {
+    showToast("请先拖入 CSV 文件后再套用模板", "error");
+    return;
+  }
+
+  const stratRadio = document.querySelector(
+    `input[name="multiJoinStrategy"][value="${tpl.joinStrategy}"]`
+  );
+  if (stratRadio) stratRadio.checked = true;
+
+  let appliedCount = 0;
+  state.multiTables.forEach((tbl, idx) => {
+    const cfg =
+      tpl.tables.find((c) => c.tableName === tbl.tableName) || tpl.tables[idx];
+    if (!cfg) return;
+    if (cfg.role === "dimension" || cfg.role === "fact") tbl.role = cfg.role;
+    if (cfg.joinKeyColumn && tbl.headers.includes(cfg.joinKeyColumn)) {
+      tbl.joinKeyColumn = cfg.joinKeyColumn;
+    }
+    if (cfg.periodColumn && tbl.headers.includes(cfg.periodColumn)) {
+      tbl.periodColumn = cfg.periodColumn;
+    }
+    if (cfg.columnMapping) {
+      const nextMap = {};
+      for (const [k, v] of Object.entries(cfg.columnMapping)) {
+        if (v && tbl.headers.includes(v)) nextMap[k] = v;
+      }
+      tbl.customMapping = nextMap;
+    }
+    appliedCount++;
+  });
+
+  renderMultiTablesList();
+  showToast(`已将模板「${tpl.name}」套用到 ${appliedCount} 张表！`, "success");
+}
+
+async function deleteSelectedMultiTemplate() {
+  const sel = document.getElementById("multiTemplateSelect");
+  const tplId = Number(sel?.value);
+  if (!tplId) {
+    showToast("请先选择要删除的模板", "error");
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/import-templates/${tplId}`, { method: "DELETE" });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "删除模板失败");
+    await fetchImportTemplates();
+    showToast(data.message, "success");
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -866,6 +1246,8 @@ async function addMultiTableFromText(tableName, csvText) {
       joinKeyColumn: info.suggestedJoinKey,
       periodColumn: info.suggestedPeriodColumn || "",
       detectedMapping: info.detectedMapping || {},
+      customMapping: {},
+      showMapping: false,
       editingText: false,
     });
     document.getElementById("multiPreviewBox").classList.add("hidden");
@@ -875,15 +1257,33 @@ async function addMultiTableFromText(tableName, csvText) {
   }
 }
 
+async function readCsvFileSmartBrowser(file) {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return { text: new TextDecoder("utf-8").decode(bytes.subarray(3)), encoding: "utf-8" };
+  }
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), encoding: "utf-8" };
+  } catch {
+    return { text: new TextDecoder("gb18030").decode(bytes), encoding: "gb18030" };
+  }
+}
+
 function handleMultiCsvFilesSelected(fileList) {
   const files = Array.from(fileList || []);
   for (const file of files) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      void addMultiTableFromText(file.name, String(reader.result || ""));
-    };
-    reader.onerror = () => showToast(`读取 ${file.name} 失败`, "error");
-    reader.readAsText(file, "utf-8");
+    void (async () => {
+      try {
+        const { text, encoding } = await readCsvFileSmartBrowser(file);
+        await addMultiTableFromText(file.name, text);
+        if (encoding === "gb18030") {
+          showToast(`已自动识别 GBK/GB18030 编码并无乱码读取 ${file.name}`, "success");
+        }
+      } catch {
+        showToast(`读取 ${file.name} 失败`, "error");
+      }
+    })();
   }
 }
 
@@ -927,6 +1327,8 @@ function addBlankManualMultiTable() {
     joinKeyColumn: "",
     periodColumn: "",
     detectedMapping: {},
+    customMapping: {},
+    showMapping: false,
     editingText: true,
   });
   renderMultiTablesList();
@@ -967,9 +1369,45 @@ function renderMultiTablesList() {
           )
           .join("");
 
-      const mappedTags = Object.entries(t.detectedMapping || {})
+      const mappedTags = Object.entries({ ...(t.detectedMapping || {}), ...(t.customMapping || {}) })
         .map(([k, v]) => `<span class="ak-code">${escapeHtml(k)} ← ${escapeHtml(v)}</span>`)
         .join(" ");
+
+      const mappableFields = [
+        ["name", "名称 (name)"],
+        ["owner", "负责人 (owner)"],
+        ["usage", "消耗量 (usage)"],
+        ["outcome", "有效产出 (outcome)"],
+        ["submitted", "发起数 (submitted)"],
+        ["failed", "失败数 (failed)"],
+        ["succeeded", "成功数 (succeeded)"],
+        ["adopted", "采纳/下载 (adopted)"],
+      ];
+
+      const customMappingHtml = t.showMapping
+        ? `<div class="multi-custom-mapping-grid">
+            ${mappableFields
+              .map(([fieldKey, fieldLabel]) => {
+                const currentVal = (t.customMapping && t.customMapping[fieldKey]) || "";
+                const opts =
+                  `<option value="">（自动：${escapeHtml(
+                    (t.detectedMapping && t.detectedMapping[fieldKey]) || "未命中"
+                  )}）</option>` +
+                  (t.headers || [])
+                    .map(
+                      (h) =>
+                        `<option value="${escapeHtml(h)}" ${h === currentVal ? "selected" : ""}>${escapeHtml(h)}</option>`
+                    )
+                    .join("");
+                return `
+                  <div class="rule-field">
+                    <label class="form-label">${fieldLabel}</label>
+                    <select class="text-input multi-colmap-select" data-uid="${escapeHtml(t.uid)}" data-field="${fieldKey}">${opts}</select>
+                  </div>`;
+              })
+              .join("")}
+           </div>`
+        : "";
 
       return `
       <div class="multi-table-card" data-uid="${escapeHtml(t.uid)}">
@@ -980,6 +1418,13 @@ function renderMultiTablesList() {
             <span class="metric-sub">${t.rowCount} 行 · ${t.headers.length} 列</span>
           </div>
           <div class="panel-btn-group">
+            ${
+              t.headers.length > 0
+                ? `<button type="button" class="btn btn-outline btn-sm multi-toggle-map-btn" data-uid="${escapeHtml(t.uid)}">
+                    ${t.showMapping ? "收起列映射" : "🧩 列映射"}
+                   </button>`
+                : ""
+            }
             <button type="button" class="btn btn-outline btn-sm multi-toggle-edit-btn" data-uid="${escapeHtml(t.uid)}">
               ${t.editingText ? "收起内容" : "编辑/粘贴"}
             </button>
@@ -1006,13 +1451,14 @@ function renderMultiTablesList() {
             t.role === "fact"
               ? `
           <div class="rule-field">
-            <label class="form-label">周期列（period）</label>
+            <label class="form-label">周期列（period / 日期）</label>
             <select class="text-input multi-period-select" data-uid="${escapeHtml(t.uid)}">${periodOptions}</select>
           </div>`
               : ""
           }
         </div>
         <div class="multi-mapped-tags">${mappedTags || '<span class="metric-sub">将按上方主键列关联</span>'}</div>
+        ${customMappingHtml}
         `
             : ""
         }
@@ -1037,6 +1483,31 @@ function renderMultiTablesList() {
     btn.addEventListener("click", () => {
       state.multiTables = state.multiTables.filter((item) => item.uid !== btn.dataset.uid);
       document.getElementById("multiPreviewBox").classList.add("hidden");
+      renderMultiTablesList();
+    });
+  });
+
+  container.querySelectorAll(".multi-toggle-map-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = state.multiTables.find((item) => item.uid === btn.dataset.uid);
+      if (target) {
+        target.showMapping = !target.showMapping;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-colmap-select").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      const field = sel.dataset.field;
+      if (!target || !field) return;
+      target.customMapping = target.customMapping || {};
+      if (sel.value) {
+        target.customMapping[field] = sel.value;
+      } else {
+        delete target.customMapping[field];
+      }
       renderMultiTablesList();
     });
   });
@@ -1125,6 +1596,8 @@ function buildMultiTablePayload() {
       role: t.role,
       joinKeyColumn: t.joinKeyColumn || undefined,
       periodColumn: t.role === "fact" && t.periodColumn ? t.periodColumn : undefined,
+      columnMapping:
+        t.customMapping && Object.keys(t.customMapping).length > 0 ? t.customMapping : undefined,
       aggregateDuplicates: true,
     })),
     joinStrategy: joinInput ? joinInput.value : "fact_left",
@@ -1234,18 +1707,23 @@ async function executeMultiTableImport() {
 
 function handleCsvFileSelected(file) {
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    document.getElementById("csvPasteArea").value = String(reader.result || "");
-    document.getElementById("csvFileNameHint").textContent = `已加载文件：${file.name}（${(
-      file.size / 1024
-    ).toFixed(1)} KB）`;
-    showToast(`已读取 ${file.name}，确认无误后点击导入`, "success");
-  };
-  reader.onerror = () => {
-    showToast("读取本地 CSV 文件失败", "error");
-  };
-  reader.readAsText(file, "utf-8");
+  void (async () => {
+    try {
+      const { text, encoding } = await readCsvFileSmartBrowser(file);
+      document.getElementById("csvPasteArea").value = text;
+      document.getElementById("csvFileNameHint").textContent = `已加载文件：${file.name}（${(
+        file.size / 1024
+      ).toFixed(1)} KB · ${encoding.toUpperCase()}）`;
+      showToast(
+        encoding === "gb18030"
+          ? `已自动将 GBK/GB18030 文件 ${file.name} 转码为 UTF-8，确认无误后点击导入`
+          : `已读取 ${file.name}，确认无误后点击导入`,
+        "success"
+      );
+    } catch {
+      showToast("读取本地 CSV 文件失败", "error");
+    }
+  })();
 }
 
 async function executeCsvImport() {
@@ -1615,6 +2093,9 @@ function initEvents() {
   document.getElementById("multiConfirmImportBtn").addEventListener("click", () => void executeMultiTableImport());
   document.getElementById("multiLoadDemoBtn").addEventListener("click", () => void loadMultiTableThreeWayDemo());
   document.getElementById("multiAddPasteBtn").addEventListener("click", addBlankManualMultiTable);
+  document.getElementById("multiApplyTemplateBtn").addEventListener("click", applySelectedMultiTemplate);
+  document.getElementById("multiSaveTemplateBtn").addEventListener("click", () => void saveCurrentMultiTemplate());
+  document.getElementById("multiDeleteTemplateBtn").addEventListener("click", () => void deleteSelectedMultiTemplate());
   document.getElementById("csvImportModal").addEventListener("click", (e) => {
     if (e.target.id === "csvImportModal") closeCsvModal();
   });
@@ -1654,6 +2135,12 @@ function initEvents() {
     dropzone.classList.remove("dragover");
     const file = e.dataTransfer?.files?.[0];
     if (file) handleCsvFileSelected(file);
+  });
+
+  // Detail Drawer Close Controls
+  document.getElementById("drawerCloseBtn").addEventListener("click", closeEntityDrawer);
+  document.getElementById("entityDrawerBackdrop").addEventListener("click", (e) => {
+    if (e.target.id === "entityDrawerBackdrop") closeEntityDrawer();
   });
 
   // Feishu Modal Controls

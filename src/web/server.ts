@@ -4,6 +4,7 @@ import path from "node:path";
 import { config } from "../config.js";
 import { getDb } from "../db/index.js";
 import { OpsRouter } from "../agent/router.js";
+import { addWeeksToLabel } from "../agent/memoryService.js";
 import { OpsWorker } from "../agent/worker.js";
 import { TaskWatchdog } from "../agent/watchdog.js";
 import { startWeeklyScheduler } from "../scheduler/cron.js";
@@ -27,6 +28,12 @@ import {
   previewMultiTableImport,
   type MultiTableImportOptions,
 } from "../db/multiTableImporter.js";
+import {
+  deleteImportTemplate,
+  listImportTemplates,
+  saveImportTemplate,
+  type ImportTableTemplateConfig,
+} from "../db/importTemplateService.js";
 import { seedDatabase } from "../db/seed.js";
 import {
   handleFeishuCardCallback,
@@ -338,14 +345,14 @@ function buildDashboardSnapshot(router: OpsRouter) {
 }
 
 export async function startWebConsole(customPort?: number): Promise<http.Server> {
-  const port = customPort || config.port || 3789;
+  const port = customPort !== undefined ? customPort : config.port || 3789;
   const router = new OpsRouter();
   const worker = new OpsWorker(router);
   const watchdog = new TaskWatchdog({ timeoutMs: 60_000, intervalMs: 10_000 });
 
   worker.start(2_000);
   watchdog.start();
-  startWeeklyScheduler(router, "0 9 * * 1");
+  const cronTask = startWeeklyScheduler(router, "0 9 * * 1");
 
   if (!getLatestCompletedInspection()) {
     router.dispatchWeeklyInspection("manual");
@@ -528,6 +535,45 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         return;
       }
 
+      if (method === "GET" && pathname === "/api/import-templates") {
+        sendJson(res, 200, { ok: true, templates: listImportTemplates() });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-templates") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as {
+              name?: string;
+              joinStrategy?: "fact_left" | "inner";
+              tables?: ImportTableTemplateConfig[];
+            })
+          : {};
+        const saved = saveImportTemplate({
+          name: body.name || "",
+          joinStrategy: body.joinStrategy,
+          tables: body.tables || [],
+        });
+        sendJson(res, 200, {
+          ok: true,
+          template: saved,
+          message: `已保存多表导入映射模板「${saved.name}」`,
+        });
+        return;
+      }
+
+      const tplDeleteMatch = pathname.match(/^\/api\/import-templates\/(\d+)$/);
+      if (method === "DELETE" && tplDeleteMatch) {
+        const id = Number(tplDeleteMatch[1]);
+        const deleted = deleteImportTemplate(id);
+        if (!deleted) {
+          sendJson(res, 404, { ok: false, error: `未找到导入模板 #${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, deletedId: id, message: `已删除导入模板 #${id}` });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/reset-seed") {
         const stats = seedDatabase(true);
         const ack = router.dispatchWeeklyInspection("manual");
@@ -565,6 +611,53 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ok: true,
           periodLabel: currentPeriod,
           memories: router.memory.listRules({ referencePeriod: currentPeriod }),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/memory") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as {
+              target_id?: string;
+              target_name?: string;
+              rule_type?: "grace_period" | "intervention_watch";
+              weeks?: number;
+              valid_until?: string;
+              reason?: string;
+            })
+          : {};
+        const targetId = String(body.target_id || "").trim();
+        const reason = String(body.reason || "").trim();
+        if (!targetId || !reason) {
+          sendJson(res, 400, { ok: false, error: "target_id 与 reason 不能为空" });
+          return;
+        }
+        const known = router.memory.listKnownEntities();
+        const matched = known.find((e) => e.id.toLowerCase() === targetId.toLowerCase());
+        const currentPeriod = router.memory.getLatestPeriod();
+        const weeks =
+          Number.isFinite(Number(body.weeks)) && Number(body.weeks) >= 1 && Number(body.weeks) <= 12
+            ? Math.round(Number(body.weeks))
+            : 2;
+        const validUntil = body.valid_until?.trim() || addWeeksToLabel(currentPeriod, weeks);
+        const ruleType =
+          body.rule_type === "intervention_watch" ? "intervention_watch" : "grace_period";
+
+        const saved = router.memory.addRule({
+          target_id: matched?.id || targetId,
+          target_name: matched?.name || String(body.target_name || targetId).trim(),
+          rule_type: ruleType,
+          reason,
+          valid_until: validUntil,
+          created_by: "ops_drawer_quick",
+        });
+        sendJson(res, 200, {
+          ok: true,
+          savedRule: saved,
+          message: `已为「${saved.target_name}」写入${
+            ruleType === "intervention_watch" ? "干预复测观察" : "宽限防误杀"
+          }记忆（至 ${saved.valid_until}）`,
         });
         return;
       }
@@ -672,11 +765,19 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
     }
   });
 
+  server.on("close", () => {
+    worker.stop();
+    watchdog.stop();
+    cronTask.stop();
+  });
+
   await new Promise<void>((resolve) => {
     server.listen(port, "127.0.0.1", () => {
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : port;
       console.log("============================================================");
       console.log(`🌐 AI Ops Agent 本地可视化控制台已启动！`);
-      console.log(`👉 访问地址：http://localhost:${port}`);
+      console.log(`👉 访问地址：http://localhost:${boundPort}`);
       console.log("============================================================");
       resolve();
     });
