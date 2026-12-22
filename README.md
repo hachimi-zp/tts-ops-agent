@@ -1,6 +1,10 @@
-# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.6.0`）
+# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.8.0`）
 
-> 一个面向 **任意 AI API / AIGC 产品 / 企业级 SaaS 商业化运营与客户留存排查** 场景的本地开箱即用 Agent 项目。采用 **领域无关通用 Schema（`id / name / owner / period / usage / outcome`）+ 多表（2/3/N 张）主键关联 CSV 导入引擎 + 多行业场景预设与自定义术语 + Router / Worker 异步解耦 + OpenAI Tool Calling 按需查库 + SQLite WAL 本地持久化 + Watchdog 乐观锁超时熔断 + 跨周期双记忆（防误杀 & 干预复测）** 架构，配备本地可视化控制台与飞书交互式双向回调闭环。
+[![CI](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-brightgreen.svg)](https://nodejs.org/)
+
+> 一个面向 **任意 AI API / AIGC 产品 / 企业级 SaaS 商业化运营与客户留存排查** 场景的本地开箱即用 Agent 项目。采用 **领域无关通用 Schema（`id / name / owner / segment / period / usage / outcome`）+ 零依赖多 Sheet `.xlsx` & GBK CSV 多表关联导入 + 可视化列映射与持久化模板 + 实体趋势诊断抽屉 + 周环比突变与客群分层阈值 + 多轮读写统一 Tool Calling（写前确认流）+ 内置标准 MCP Server + SQLite WAL 本地持久化 + Watchdog 超时熔断 + 飞书双向回调闭环** 架构。
 
 ---
 
@@ -8,25 +12,26 @@
 
 在 **大模型 API（MaaS）、AIGC 内容生成（视频/图像/语音/数字人）与企业级 SaaS / Agent 平台** 的日常商业化运营中，运营与客户成功团队普遍面临四类高频痛点：
 
-1. **接口/任务高失败导致的“硬流失”**：客户调用频繁超时、触发限流或入参报错（`failed / submitted >= 25%`），若未及时排障，客户会快速静默流失。
-2. **“跑成功了但没采纳/没下载”的隐性 Badcase 流失**：任务状态虽然成功，但客户只看不采纳/不导出（`adopted / succeeded < 25%`），往往意味着模型效果或生成质量不达预期，靠人工很难每周从大盘里筛出。
-3. **高消耗 × 低产出的资源空耗**：部分账号持续产生高额推理/额度消耗（异常脚本重试、死循环、测试账号未下线），却几乎没有有效业务产出，持续侵蚀算力配额与毛利。
-4. **传统无状态脚本易“误杀”且无法追踪挽留效果**：负责人报备“客户正在灰度验收，宽限 2 周”或运营“已排查 Badcase 并发送新版教程，观察 2 周”后，无状态脚本次周仍会重复报警，也无法自动对比干预前后的**周环比恢复情况**。
+1. **接口/任务高失败导致的“硬流失”**：客户调用频繁超时、触发限流或入参报错（`failed / submitted >= 25%`），或失败率虽未破绝对红线但**周环比骤升（`>= +15pp`）**，若未及时排障客户会快速静默流失。
+2. **“跑成功了但没采纳/没下载”的隐性 Badcase 流失**：任务状态虽然成功，但客户只看不采纳/不导出（`adopted / succeeded < 25%` 或周环比骤降 `>= 25pp`），往往意味着模型效果或生成质量不达预期，靠人工很难每周从大盘里筛出。
+3. **高消耗 × 低产出的资源空耗与大/小客群尺度错配**：部分账号持续产生高额推理/额度消耗却几乎没有有效产出；同时 KA 大客户与 Trial 试用客户体量相差悬殊，“一刀切”阈值容易误杀或漏报。
+4. **原始数据割裂 + 无状态脚本易“误杀”**：客户表、制作表、账单表分散在多个 Excel/GBK CSV 文件中且列名/日期格式各异；负责人报备宽限或运营已排查 Badcase 后，无状态脚本次周仍会重复报警，且无法追踪干预后的**周环比恢复走势**。
 
 ---
 
 ## 二、3 分钟接入你自己的业务数据（开箱即用指南）
 
-本项目已全面解除特定行业命名绑定——**`id` 就是任意格式的 `id`**（支持纯数字 `10086`、连字符 `org-alpha-01`、自定义 `cust_001` 等），无需修改代码即可适配任意团队：
+本项目已全面解除特定行业命名绑定——**`id` 就是任意格式的 `id`**（支持纯数字 `10086`、连字符 `org-alpha-01`、自定义 `cust_001` 等），支持直接拖入 **`.xlsx`（多 Sheet 自动拆分）与 UTF-8 / GBK / GB18030 `.csv`** 文件，且支持自然日期（`2026-03-05` / `2026/3/5` / `2026年3月5日` / `20260305`）自动归桶至 ISO 周（`2026-W10`）并自动 `SUM` 聚合：
 
-### 1. 通用标准 10 列 CSV（最小仅需前 3 列 `id,name,period`）
+### 1. 通用标准 11 列 Schema（最小仅需前 3 列 `id,name,period`）
 
 | 字段名 | 是否必填 | 含义说明 | 自动兼容的常见中英文/旧版别名 |
 | :--- | :---: | :--- | :--- |
 | **`id`** | 必填 | 客户 / 租户 / 账号唯一标识（任意格式） | `id`, `account_id`, `customer_id`, `tenant_id`, `org_id`, `ak_id`, `客户id`, `租户id` |
 | **`name`** | 必填 | 客户 / 团队 / 项目名称 | `name`, `customer_name`, `tenant_name`, `客户名`, `客户名称`, `名称` |
-| **`period`** | 必填 | 统计周期（推荐 ISO 周 `YYYY-Www`） | `period`, `week_label`, `week`, `周次`, `周期` |
+| **`period`** | 必填 | 统计周期或自然日期（自动归桶 ISO 周 `YYYY-Www`） | `period`, `week_label`, `week`, `date`, `周次`, `周期`, `日期`, `统计日期` |
 | **`owner`** | 可选 | 对接负责人（CSM / BD / 运营） | `owner`, `csm`, `bd_name`, `负责人`, `客户经理`, `对接bd` |
+| **`segment`** | 可选 | 客群分层（如 `KA` / `SMB` / `Trial` / `Standard`，支持分层阈值） | `segment`, `tier`, `level`, `plan`, `客群分层`, `客户等级`, `套餐等级` |
 | **`usage`** | 可选 | 资源消耗量（Token / 积分 / 字符 / GPU 时长） | `usage`, `tokens`, `credits`, `chars_used`, `消耗量`, `算力消耗` |
 | **`outcome`** | 可选 | 有效业务产出（采纳量 / 播放量 / 完成单量） | `outcome`, `output`, `video_views`, `有效产出`, `分发量`, `播放量` |
 | **`submitted`** | 可选 | 发起请求 / 任务总数（可由 `failed+succeeded` 自动补全） | `submitted`, `requests`, `tasks_submitted`, `发起数`, `请求数` |
@@ -34,31 +39,27 @@
 | **`succeeded`** | 可选 | 成功数（可由 `submitted-failed` 自动补全） | `succeeded`, `success`, `tasks_succeeded`, `成功数` |
 | **`adopted`** | 可选 | 最终采纳 / 下载 / 导出 / 确认数（自动钳制 ≤ `succeeded`） | `adopted`, `downloaded`, `exported`, `tasks_downloaded`, `采纳数`, `下载数` |
 
-示例 CSV：
-```csv
-id,name,owner,period,usage,outcome,submitted,failed,succeeded,adopted
-10086,星云科技,张敏,2026-W11,180000,12000,150,63,87,70
-org-alpha-01,阿尔法企业团队,李明,2026-W11,260000,4500,82,4,78,8
-```
+### 2. 多表 & 多 Sheet `.xlsx` 关联导入 + 列映射模板（`v0.6`–`v0.8`）
 
-### 2. 支持多表关联导入（2 张 / 3 张 / N 张独立 CSV 按主键拼合，`v0.6` 新增）
+实际业务中，**「客户 + 负责人/BD + 分层表」**往往来自 CRM，**「制作/生成漏斗表」**来自任务后台，**「算力账单/分发表」**来自计费或内容平台，且各表主键与业务列名不统一：
 
-实际业务中，**「客户 + 负责人/BD 表」**往往来自 CRM，**「制作/生成漏斗表」**来自任务后台，**「算力账单/分发表」**来自计费或内容平台，且各表主键列名常常不统一（如 `id`、`客户编号`、`creator_id`、`billing_uid`）。
-
-- **Web 控制台方式**：点击 **【📥 导入 CSV 数据】→【🔗 多表关联导入】**，一次拖入 2~N 张表（或点击【🧪 加载 3 表关联示例】），为每张表确认角色（维度表 / 事实表）和**自己备注的关联主键列**，点击 **【🔍 预览关联结果】** 核对主键命中率、孤儿 ID 警告与合并样例后一键导入巡检。
-- **CLI 一行命令**：使用 `文件路径[:自定义主键列]` 语法一次拼合多张 CSV：
+- **Web 控制台方式**：点击 **【📥 导入数据 (CSV / XLSX)】→【🔗 多表 / 多 Sheet 关联导入】**：
+  - 支持一次拖入 2~N 张 `.csv`（UTF-8 / Windows Excel GBK 自动无乱码转码）或直接拖入**单个多 Sheet `.xlsx` 工作簿**自动拆分所有 Sheet 为独立表卡片；
+  - 支持在每张表卡片中自由指定**关联主键列**、展开**非标列自定义映射**（如将 `花费点数` 映射到 `usage`），并点击 **【💾 保存为映射模板】** 持久化到 SQLite，下周导入同名报表时一键套用；
+  - 点击 **【🔍 预览关联结果】** 核对主键命中率、孤儿 ID 警告与合并样例后一键导入巡检。
+- **CLI 一行命令**：支持 `.csv`、`.xlsx`、`file.xlsx#Sheet名` 与 `:自定义主键列` 语法：
 ```bash
-# 示例：客户与BD表（主键:客户编号） + 制作漏斗表（主键:creator_id） + 算力账单表（主键:billing_uid）
-npx tsx src/index.ts import-multi ./customers.csv:客户编号 ./production.csv:creator_id ./billing.csv:billing_uid upsert fact_left
+# 单表导入（自动识别 GBK / UTF-8 / .xlsx 及自然日期归桶）
+npx tsx src/index.ts import ./weekly_export.xlsx#制作数据 upsert
+
+# 多表关联导入（或直接传入单个多 Sheet .xlsx 自动拆分全部非空 Sheet 关联）
+npx tsx src/index.ts import-multi ./crm.csv:客户编号 ./production.xlsx#漏斗:creator_id upsert fact_left
+npx tsx src/index.ts import-multi ./ops_workbook.xlsx upsert fact_left
 ```
-- **智能合并能力**：
-  - 同表内相同 `(主键, 周期)` 多行明细自动 `SUM` 聚合；
-  - 跨多张事实表按实际存在列增量合并，绝不用缺失列覆盖他表真实指标；
-  - 支持大小写主键容错、`fact_left`（保留全部事实并标黄未建档 ID）/ `inner`（严格内连接）策略，以及单独上传维度表批量更新历史记录的负责人（如 BD/CSM 交接）。
 
 ### 3. 一键切换行业预设或自定义术语
 
-在 Web 控制台点击顶部 **【🌐 业务场景】**，即可一键套用 3 套内置模板，或自由改写消耗单位、产出名称、负责人称谓与采纳动作名，看板、周报、话术与飞书卡片将全自动联动更新：
+在 Web 控制台点击顶部 **【🌐 业务场景】**，即可一键套用 3 套内置模板，或自由改写消耗单位、产出名称、负责人称谓与采纳动作名：
 
 | 预设模板 | 适用场景 | 主体 & 负责人 | 消耗 (`usage`) / 产出 (`outcome`) | 漏斗口径 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -68,55 +69,58 @@ npx tsx src/index.ts import-multi ./customers.csv:客户编号 ./production.csv:
 
 ---
 
-## 三、核心架构设计
+## 三、核心架构与工程亮点
 
 ```mermaid
 flowchart TB
-    User["运营 / CSM 人员（Web 控制台 / 本地 CSV / CLI 对话）"] --> Router
+    User["运营 / CSM 人员（Web 控制台 / 本地 CSV & XLSX / CLI 对话）"] --> Router
+    McpClient["外部 AI 工具（Cursor / Claude Desktop / Antigravity）"] <-->|"MCP Stdio JSON-RPC 2.0"| McpServer["内置 MCP Server (src/mcp/server.ts)\n9 大读写工具直连 SQLite"]
     Cron["定时调度器（node-cron: 每周一 09:00）"] --> Router
     FeishuCB["飞书交互卡片双向回调\n(POST /api/feishu/callback)"] -->|"写入宽限/干预记忆 + 触发重算"| Router
 
-    subgraph Core["Agent 核心解耦架构 (v0.5)"]
-        Router["Router（轻量路由 & Tool Calling 对话层）\n• OpenAI Function Calling 按需调用 7 大只读查库工具\n• 动态识别任意格式 ID 与实体名，写入跨周期记忆\n• 毫秒级生成 pending 工单，绝不阻塞交互"]
-        Worker["Worker（异步巡检执行器）\n• 原子领单 + 乐观锁回写 (AND status='running') + AbortController 超时中断\n• 动态阈值 5 步漏斗多风险标签分级 + ISO 连续周/周环比 + 双记忆并存\n• 精简聚合上下文调用 OpenAI LLM 生成周报与话术（故障自动降级离线引擎）"]
-        Watchdog["Watchdog（看门狗）\n• 定期巡查 running 超时 >60s 任务\n• 自动标记 failed 熔断并记录 logs/watchdog.log（防迟到 Worker 覆写）"]
+    subgraph Core["Agent 核心解耦架构 (v0.8)"]
+        Router["Router（多轮会话 & 统一读写 Tool Calling 层）\n• 持久化多轮会话与中文指代消歧（第一个 / 刚才那个）\n• 在线 10 工具统一调用（7 只读 + 3 写提案）+ Human-in-the-loop 写前确认\n• 毫秒级生成 pending 工单，绝不阻塞交互"]
+        Worker["Worker（异步巡检执行器）\n• 原子领单 + 乐观锁回写 + AbortController 超时中断\n• 全局+分层差异化阈值 + 周环比突变预警 + 并发风险标签 + 双记忆并存\n• 精简聚合上下文调用 OpenAI LLM 生成周报与话术（故障自动降级离线引擎）"]
+        Watchdog["Watchdog（看门狗）\n• 定期巡查 running 超时 >60s 任务，自动标记 failed 熔断"]
     end
 
-    subgraph Storage["SQLite 本地持久化层（data/ops_agent.db, WAL 模式 + 旧库自动无损迁移）"]
-        T1["usage_metrics_weekly（通用 id/name/owner/period/usage/outcome + 4 步漏斗）"]
-        T2["tasks（异步巡检任务状态机）"]
-        T3["memory_rules（target_id 宽限防误杀 + 干预复测双记忆）"]
-        T4["rule_settings（持久化动态业务分级阈值）"]
-        T5["domain_settings（多行业场景预设与自定义术语）"]
+    subgraph Storage["SQLite 本地持久化层（data/ops_agent.db, WAL 模式 + 自动无损迁移）"]
+        T1["usage_metrics_weekly（id/name/owner/segment/period/usage/outcome + 4 步漏斗）"]
+        T2["tasks（异步巡检任务状态机） · chat_sessions（多轮会话与待确认动作）"]
+        T3["memory_rules（宽限防误杀 + 干预复测双记忆） · import_templates（列映射模板）"]
+        T4["rule_settings + segment_rule_settings（全局 & 客群分层阈值） · domain_settings"]
     end
 
-    Csv["本地脱敏 CSV 导入器\n（通用/中文/旧版表头映射、漏斗一致性校验与截断告警）"] --> T1
-    Router -->|"写入工单 / 记忆 / 阈值 / 场景"| Storage
-    Storage -->|"轮询 + 事件消费"| Worker
-    Watchdog -.->|"超时巡检熔断"| T2
-    Worker --> Output["产物输出\n• 本地 Web 控制台（动态术语看板 / 可配阈值 / LLM 话术双视图 / 飞书回调模拟器）\n• 飞书交互式告警卡片（含一键宽限/标记排查快捷按钮）"]
-    Output -.->|"群内点击快捷按钮"| FeishuCB
+    Importer["零依赖数据导入层\n（多 Sheet XLSX / GBK CSV / 日期归桶 / 多表主键关联 / 非标列映射）"] --> T1
+    Router --> Storage
+    McpServer --> Storage
+    Storage --> Worker
+    Watchdog -.-> T2
+    Worker --> Output["产物输出\n• 本地 Web 控制台（实体 SVG 趋势抽屉 / 写前确认卡片 / 分层规则弹窗 / 飞书模拟器）\n• 飞书交互式告警卡片（含一键宽限/标记排查快捷按钮）"]
+    Output -.-> FeishuCB
 ```
 
-### 核心工程亮点
-- **完全通用 Schema + 自动向后兼容（v0.5）**：数据库、API 与 CSV 全面统一为 `id / name / owner / period / usage / outcome / submitted / failed / succeeded / adopted`，老版本数据库（`api_usage_weekly` / `ak_id`）启动时自动无损迁移，旧版 CSV 表头 100% 兼容。
-- **多风险标签 & ISO-8601 严谨周期**：并行计算 `资源空耗 / 硬失败预警 / 低采纳 Badcase` 三类风险并输出 `risk_tags` 与 `secondary_risk_notes`；按标准 ISO-8601 周日历（兼容 52/53 周跨年）严格校验连续性避免缺周误关停，历史日期回测完全幂等。
-- **双模式跨周期记忆并存**：按 `(target_id, rule_type)` 独立匹配规则，同一主体可同时生效 `grace_period` 与 `intervention_watch`；干预恢复至任意健康态（`常规平稳` / `健康高产` / `潜力观察`）均自动标记恢复。
-- **Agent Tool Calling 按需查库 + 精简上下文**：数据问答采用最多 4 轮 OpenAI Function Calling（内置 `get_overview_kpi`、`list_entities_by_tier`、`get_entity_detail`、`get_owner_waste_ranking`、`list_memory_rules`、`get_rule_thresholds`、`get_domain_profile` 7 大只读工具），周报生成采用精简聚合载荷并在 API 异常时自动降级本地离线引擎。
-- **并发可靠 & 飞书双向闭环**：Worker 乐观锁回写 + `AbortController` 请求取消防止覆写 Watchdog 熔断结果；飞书卡片内嵌一键宽限/标记排查按钮，后端 `POST /api/feishu/callback` 支持 URL 握手、Token 校验与 v1/v2 卡片回调，控制台内置本地模拟器。
+### 核心工程亮点（`v0.5` → `v0.8`）
+- **零依赖多 Sheet `.xlsx` & GBK CSV 导入（v0.7–v0.8）**：纯 TypeScript + `node:zlib` 原生解析 OOXML `.xlsx` 工作簿（支持多 Sheet、共享字符串表与 Excel 序列日期转 `YYYY-MM-DD`），配合 GBK/GB18030 自动转码、自然日期归桶 ISO 周、可视化列映射与模板持久化（`import_templates`），彻底打通日常报表最后一公里。
+- **实体详情诊断抽屉 & 零依赖 SVG 趋势图（v0.7）**：点击看板任意主体即可滑出侧边诊断抽屉，内置纯原生 SVG 双折线/柱状趋势图（失败率 vs 采纳率、资源消耗 vs 业务产出）、近 4 周明细与一键快捷录入宽限/干预记忆表单。
+- **周环比突变预警 & 客群分层阈值（v0.8）**：除绝对红线外，支持配置周环比失败率飙升（默认 `+15pp`）与采纳率骤降（默认 `-25pp`）提前打出 `环比突变预警` 标签；并支持按 `segment`（如 `KA` / `SMB` / `Trial`）配置差异化覆盖阈值，未覆盖项自动继承全局规则。
+- **多轮会话指代消歧 & 读写统一 Tool Calling 确认流（v0.8）**：会话状态持久化在 `chat_sessions`，支持“查完异常清单后直接说 `给第一个客户加2周干预观察`”；在线模式将 7 个只读工具与 3 个写提案工具统一交给 LLM 调度，写操作先返回结构化确认卡片（Human-in-the-loop），用户确认后才真正落库。
+- **内置标准 MCP Server 模式（v0.8）**：零额外依赖实现标准 JSON-RPC 2.0 over stdio，运行 `npm run mcp` 即可被 Cursor、Claude Desktop、Antigravity 等外部客户端无缝挂载为运营数据与治理工具集。
+- **全链路工程质量保障（v0.7–v0.8）**：内置 8 套端到端自动化测试（含真实 HTTP API 集成测试与真实 MCP Stdio 子进程测试）、GitHub Actions CI 工作流（Node 22 自动运行）与 MIT 开源协议。
 
 ---
 
-## 四、默认业务分级规则（支持 Web 端动态调参持久化）
+## 四、默认业务分级规则（支持全局 + 客群分层动态持久化）
 
-默认规则定义于 `src/rules/ruleConfigService.ts` 与 `src/rules/healthClassifier.ts`，可在控制台 **【🎛️ 规则阈值】** 中可视化修改并持久化：
+可在控制台 **【🎛️ 规则阈值】** 中可视化修改全局阈值、周环比突变阈值以及 `KA / SMB / Trial` 差异化分层覆盖策略：
 
-| 健康度分级 | 默认触发阈值 | 风险信号 | 默认治理动作 |
+| 健康度分级 / 预警标签 | 默认触发阈值 | 风险信号 | 默认治理动作 |
 | :--- | :--- | :--- | :--- |
 | 🔴 **建议关停** | 连续 **≥ 2 期** `usage > 300,000` 且 `outcome < 1,000`（无有效宽限） | 资源空耗风险 | P0：建议限流/回收配额，同步负责人通知核查 |
 | 💥 **高失败预警** | `submitted >= 10` 且 **失败率 `>= 25%`**（无有效干预观察） | 硬失败流失风险 | P0：优先联动研发查超时/限流或入参报错日志 |
 | 🔍 **低采纳预警** | `succeeded >= 10` 且 **采纳率 `< 25%`**（无有效干预观察） | 效果不满/Badcase 流失风险 | P1：抽检未采纳/未导出样本定位 Badcase 并回访挽留 |
 | 🟠 **空耗预警** | 本期**首次**出现 `usage > 300,000` 且 `outcome < 1,000` | 资源空耗风险 | P1：负责人 48 小时内联系核查调用异常或上线节奏 |
+| ⚡ **环比突变预警**（并发标签） | 失败率周环比骤升 **`>= +15pp`** 或采纳率周环比骤降 **`>= 25pp`** | 恶化趋势提前预警 | 即使未触及绝对红线，提前透出突变提醒防静默恶化 |
 | 🩺 **干预复测观察** | 命中 `intervention_watch` 有效干预记忆的高失败/低采纳主体 | 挽留复测中 | 自动追踪周环比恢复，恢复健康态后标记已恢复 |
 | 🟣 **宽限期观察** | 命中 `grace_period` 有效宽限记忆的空耗主体 | 记忆防误杀 | 自动暂缓关停并透出并发漏斗风险提醒 |
 | 🌟 **潜力观察** | `usage < 100,000` 且 `outcome >= 50,000` | 无明显风险 | 高 ROI 潜力标杆，建议主动运营扩量升级 |
@@ -124,36 +128,68 @@ flowchart TB
 
 ---
 
-## 五、项目目录结构
+## 五、接入 MCP Server（Cursor / Claude Desktop / Antigravity）
+
+本项目内置零依赖标准 MCP Server（`src/mcp/server.ts`，协议版本 `2024-11-05`），暴露 **9 个运营读写工具**：
+- **7 个只读分析工具**：`get_overview_kpi`、`list_entities_by_tier`、`get_entity_detail`、`get_owner_waste_ranking`、`list_memory_rules`、`get_rule_thresholds`（含分层策略）、`get_domain_profile`
+- **2 个治理执行工具**：`add_memory_rule`（写入宽限/干预记忆）、`trigger_inspection`（即时执行巡检并输出周报）
+
+在你的 MCP 客户端配置文件中加入以下配置即可直接使用：
+
+```json
+{
+  "mcpServers": {
+    "ai-ops-agent": {
+      "command": "npx",
+      "args": ["tsx", "/绝对路径/tts-ops-agent/src/mcp/server.ts"],
+      "env": {
+        "DB_PATH": "/绝对路径/tts-ops-agent/data/ops_agent.db"
+      }
+    }
+  }
+}
+```
+
+---
+
+## 六、项目目录结构
 
 ```text
 tts-ops-agent/
+├── .github/workflows/ci.yml       # GitHub Actions CI（Node 22 自动执行 typecheck + 全量测试）
+├── LICENSE                        # MIT 开源协议
 ├── public/                        # 本地可视化控制台前端（纯原生 HTML/CSS/JS，零构建）
-│   ├── index.html                 # 动态术语看板 + 业务场景/规则阈值/CSV导入/飞书回调弹窗
+│   ├── index.html                 # 动态术语看板 + SVG趋势详情抽屉 + 场景/分层规则/多表XLSX模板弹窗
 │   ├── styles.css
 │   └── app.js
 ├── src/
 │   ├── config.ts                  # 环境变量加载与默认 SQLite 路径兼容解析
-│   ├── types.ts                   # 通用核心类型定义（EntityEvaluation / DomainProfile / RuleThresholds）
-│   ├── index.ts                   # CLI 统一入口（web / inspect / import / chat / memory / daemon）
+│   ├── types.ts                   # 通用核心类型定义（EntityEvaluation / SegmentRulePolicy / DomainProfile）
+│   ├── index.ts                   # CLI 统一入口（web / inspect / import / import-multi / chat / memory / mcp / daemon）
 │   ├── db/
 │   │   ├── index.ts               # SQLite WAL 连接、表初始化与旧版数据库自动无损迁移
-│   │   ├── csvImporter.ts         # 通用/中英文/旧版表头 CSV 解析、漏斗钳制与 upsert/replace 导入
-│   │   ├── multiTableImporter.ts  # 2/3/N 张表主键关联引擎（自定义主键、明细聚合、非覆盖合并与预览）
+│   │   ├── textDecoder.ts         # UTF-8 / UTF-16 / GBK / GB18030 自动探测无乱码解码器
+│   │   ├── xlsxReader.ts          # 零依赖 OOXML .xlsx 多 Sheet 解析与日期序列解码器
+│   │   ├── csvImporter.ts         # 通用/中英文/旧版表头 CSV 解析、日期归桶、漏斗钳制与导入
+│   │   ├── multiTableImporter.ts  # 2/3/N 张表主键关联引擎（自定义主键、非标列映射、明细聚合与预览）
+│   │   ├── importTemplateService.ts # 多表映射模板持久化 CRUD（SQLite import_templates）
 │   │   └── seed.ts                # 19 个通用主体（cust_001..cust_019）× 4 周仿真数据生成器
 │   ├── rules/
-│   │   ├── healthClassifier.ts    # 多风险标签漏斗分级引擎、ISO 连续周校验与双记忆匹配
-│   │   ├── ruleConfigService.ts   # 动态业务分级阈值持久化（SQLite rule_settings）
+│   │   ├── healthClassifier.ts    # 分层阈值 + 周环比突变预警 + 多风险标签漏斗分级与双记忆匹配
+│   │   ├── ruleConfigService.ts   # 全局与客群分层阈值持久化（rule_settings / segment_rule_settings）
 │   │   ├── domainProfileService.ts# 多行业场景预设（general_ai_api/aigc_media/enterprise_saas）与自定义术语
-│   │   └── weekUtils.ts           # 标准 ISO-8601 周日历计算（兼容 52/53 周跨年）
+│   │   └── weekUtils.ts           # 标准 ISO-8601 周日历计算与自然日期自动归桶
 │   ├── llm/
-│   │   └── client.ts              # OpenAI 兼容调用（Tool Calling 4 轮循环 + 精简载荷 + 异常自动降级）
+│   │   └── client.ts              # OpenAI 兼容调用（统一读写 Tool Calling + 精简载荷 + 异常自动降级）
 │   ├── agent/
-│   │   ├── router.ts              # Router：任意格式 ID 实体消歧、记忆录入、异步派单与对话路由
-│   │   ├── tools.ts               # Agent 7 大只读按需查库工具与精简上下文构造器
+│   │   ├── router.ts              # Router：多轮会话指代消歧、写前确认流、记忆录入与异步派单
+│   │   ├── sessionService.ts      # 多轮对话与待确认动作持久化服务（SQLite chat_sessions）
+│   │   ├── tools.ts               # 7 只读 + 3 写提案工具定义与精简上下文构造器
 │   │   ├── worker.ts              # Worker：乐观锁异步巡检、AbortController 超时中断与报告归档
 │   │   ├── memoryService.ts       # memory_rules 跨周期记忆增删查与过期清理
 │   │   └── watchdog.ts            # Watchdog：running 超 60s 自动标记 failed 并写告警日志
+│   ├── mcp/
+│   │   └── server.ts              # 零依赖标准 MCP Server（JSON-RPC 2.0 over stdio，9 大读写工具）
 │   ├── integrations/
 │   │   └── feishu.ts              # 飞书交互式告警卡片推送 + 快捷按钮双向回调处理器
 │   ├── scheduler/
@@ -166,7 +202,9 @@ tts-ops-agent/
 │       ├── reliability.test.ts    # 核心边界与可靠性专项测试（T1–T8）
 │       ├── v04Upgrade.test.ts     # 可配阈值 + Tool Calling + 飞书双向回调专项测试
 │       ├── generalization.test.ts # 任意 ID / 旧 CSV / 旧库无损迁移 / 多场景联动测试（G1–G4）
-│       └── multiTableImport.test.ts # 多表（2/3/N 张）异名主键关联、明细聚合与维度更新测试（M1–M5）
+│       ├── multiTableImport.test.ts # 多表异名主键关联、明细聚合与维度更新测试（M1–M5）
+│       ├── httpApi.test.ts        # GBK/日期归桶/映射模板/XLSX/分层规则真实 HTTP E2E 测试
+│       └── p1Upgrade.test.ts      # 多 Sheet XLSX + 环比/分层 + 多轮指代确认流 + MCP Stdio 测试
 ├── .env.example
 ├── .gitignore
 ├── package.json
@@ -175,10 +213,10 @@ tts-ops-agent/
 
 ---
 
-## 六、本地快速运行
+## 七、本地快速运行
 
 ### 1. 环境准备
-- 安装 **Node.js `>= 22.13`**（内置原生 `node:sqlite`，零 C++ 编译依赖）
+- 安装 **Node.js `>= 22.13`**（内置原生 `node:sqlite` 与 `node:zlib`，零 C++ 编译依赖）
 
 ### 2. 安装与启动
 ```bash
@@ -190,16 +228,17 @@ npm run seed           # 初始化数据库与 19 个通用仿真主体
 npm run web            # 启动控制台，浏览器访问 http://localhost:3789
 ```
 
-### 3. CLI 与全量自动化测试
+### 3. CLI、MCP 与全量自动化测试
 ```bash
-npx tsx src/index.ts import ./my_metrics.csv upsert  # 本地导入单张脱敏 CSV 数据
+npx tsx src/index.ts import ./my_metrics.xlsx upsert  # 单表导入（CSV/GBK/XLSX + 自然日期自动归桶）
 npx tsx src/index.ts import-multi ./customers.csv:客户编号 ./production.csv:creator_id upsert  # 多表关联导入
 npm run inspect              # 手动立即触发一次全链路巡检
-npm run chat                 # 终端自然语言对话模式
+npm run chat                 # 终端多轮自然语言对话模式
+npm run mcp                  # 以标准 MCP Server (stdio) 启动供外部 AI 客户端接入
 npm run memory:list          # 查看当前生效的跨周期记忆
-npm run test:all             # 一键运行 TypeScript 检查 + 全部 6 套自动化测试
-npm run test:multitable      # 运行多表异名主键关联、明细聚合与纯维度更新测试（M1–M5）
-npm run test:generalization  # 运行任意 ID / 旧 CSV / 旧库迁移 / 多场景联动测试
+npm run test:all             # 一键运行 TypeScript 检查 + 全部 8 套自动化测试
+npm run test:p1              # 运行 v0.8 专项测试（XLSX多Sheet / 环比&分层 / 多轮确认 / MCP Stdio）
+npm run test:http            # 运行真实本地 HTTP API 端到端集成测试
 npm run watchdog:test        # 验证 Watchdog 60s 超时熔断告警
 npm run daemon               # 启动后台守护服务（每周一 09:00 定时巡检 + Watchdog）
 ```
