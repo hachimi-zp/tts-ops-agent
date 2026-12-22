@@ -32,11 +32,15 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "tenant_id",
     "org_id",
     "entity_id",
+    "user_id",
     "uid",
     "ak_id",
     "ak",
     "客户id",
+    "用户id",
+    "用户uid",
     "账号id",
+    "账号uid",
     "租户id",
     "主体id",
     "客户ak",
@@ -50,9 +54,13 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "account_name",
     "tenant_name",
     "entity_name",
+    "user_name",
+    "username",
     "customer",
     "客户名",
     "客户名称",
+    "用户名",
+    "用户名称",
     "租户名称",
     "账号名称",
     "名称",
@@ -76,6 +84,7 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "tier",
     "customer_tier",
     "account_tier",
+    "member_type",
     "level",
     "tag",
     "客户分层",
@@ -84,8 +93,27 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "客群",
     "等级",
     "客户等级",
+    "会员类型",
+    "消费会员类型",
+    "用户类型",
+    "是否付费",
   ],
-  period: ["period", "week_label", "week", "date", "周次", "周期", "日期", "统计周期", "统计日期"],
+  period: [
+    "period",
+    "week_label",
+    "week",
+    "date",
+    "event_day",
+    "stat_date",
+    "dt",
+    "周次",
+    "周期",
+    "日期",
+    "时间",
+    "统计周期",
+    "统计日期",
+    "统计时间",
+  ],
   usage: [
     "usage",
     "usage_amount",
@@ -100,6 +128,10 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "消耗字符",
     "字符消耗",
     "积分消耗",
+    "消耗积分",
+    "实际消耗积分",
+    "当日积分消耗量",
+    "实际扣除/获取（积分）",
     "本周消耗",
   ],
   outcome: [
@@ -131,6 +163,9 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "总生成数",
     "任务触发数",
     "提交数",
+    "提交任务数",
+    "当日提交任务数",
+    "总任务数",
   ],
   failed: [
     "failed",
@@ -154,6 +189,9 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "生成成功数",
     "任务成功数",
     "完成数",
+    "当日生成视频数",
+    "生成视频数",
+    "成功任务数",
   ],
   adopted: [
     "adopted",
@@ -265,15 +303,25 @@ export function importUsageCsv(
   const headers = parseCsvLine(lines[0]);
   const colIdx = resolveHeaderIndex(headers);
 
-  const requiredFields: CanonicalField[] = ["id", "name", "period"];
+  const requiredFields: CanonicalField[] = ["id", "period"];
   const missing = requiredFields.filter((f) => colIdx[f] === -1);
   if (missing.length > 0) {
     throw new Error(
-      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 id(客户/租户ID)、name(名称)、period(周期/周次)。`
+      `CSV 缺少必填列：${missing.join(", ")}。请至少包含 id(客户/用户ID) 与 period(周期/日期)。`
     );
   }
 
   const warnings: string[] = [];
+  if (colIdx.name === -1) {
+    warnings.push("未检测到名称列（name/user_name/客户名称），已自动使用 ID 作为默认展示名");
+  }
+  const cleanTextCell = (raw: string | undefined, fallback: string): string => {
+    const val = (raw || "").trim();
+    if (!val || /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN)$/i.test(val)) {
+      return fallback;
+    }
+    return val;
+  };
   let dateBucketedCount = 0;
   const aggregatedMap = new Map<
     string,
@@ -294,12 +342,15 @@ export function importUsageCsv(
 
   for (let i = 1; i < lines.length; i++) {
     const cols = parseCsvLine(lines[i]);
-    const entityId = (cols[colIdx.id] || "").trim();
-    const entityName = (cols[colIdx.name] || "").trim();
-    const rawPeriod = (cols[colIdx.period] || "").trim();
+    const entityId = cleanTextCell(cols[colIdx.id], "");
+    const entityName =
+      colIdx.name >= 0 ? cleanTextCell(cols[colIdx.name], entityId) : entityId;
+    const rawPeriod = cleanTextCell(cols[colIdx.period], "");
 
-    if (!entityId || !entityName || !rawPeriod) {
-      warnings.push(`第 ${i + 1} 行缺少必填标识字段，已自动跳过`);
+    if (!entityId || !rawPeriod) {
+      if (warnings.length < 20) {
+        warnings.push(`第 ${i + 1} 行缺少必填标识或周期字段，已自动跳过`);
+      }
       continue;
     }
 
@@ -308,15 +359,17 @@ export function importUsageCsv(
     if (normPeriod.convertedFromDate) {
       dateBucketedCount++;
     } else if (!normPeriod.isValidIsoWeek) {
-      warnings.push(
-        `第 ${i + 1} 行 (${entityId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式，可能影响周环比与连续周计算`
-      );
+      if (warnings.length < 20) {
+        warnings.push(
+          `第 ${i + 1} 行 (${entityId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式，可能影响周环比与连续周计算`
+        );
+      }
     }
 
     const owner =
-      colIdx.owner >= 0 && cols[colIdx.owner] ? cols[colIdx.owner].trim() : "未分配";
+      colIdx.owner >= 0 ? cleanTextCell(cols[colIdx.owner], "未分配") : "未分配";
     const segment =
-      colIdx.segment >= 0 && cols[colIdx.segment] ? cols[colIdx.segment].trim() : "Standard";
+      colIdx.segment >= 0 ? cleanTextCell(cols[colIdx.segment], "Standard") : "Standard";
     const usage = colIdx.usage >= 0 ? parseNonNegInt(cols[colIdx.usage]) : 0;
     const outcome = colIdx.outcome >= 0 ? parseNonNegInt(cols[colIdx.outcome]) : 0;
 
@@ -326,7 +379,9 @@ export function importUsageCsv(
     const adopted = colIdx.adopted >= 0 ? parseNonNegInt(cols[colIdx.adopted]) : 0;
 
     // 自动补全与校验漏斗字段一致性
-    if (submitted > 0 && succeeded === 0 && failed <= submitted) {
+    if (submitted > 0 && colIdx.failed === -1 && succeeded > 0 && succeeded <= submitted) {
+      failed = submitted - succeeded;
+    } else if (submitted > 0 && succeeded === 0 && failed <= submitted) {
       succeeded = submitted - failed;
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;

@@ -307,28 +307,35 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   const dimensionMap = new Map<string, DimensionRecord>();
   const factMap = new Map<string, FactAccumulator>();
 
+  const cleanCell = (raw: string | undefined): string => {
+    const val = (raw || "").trim();
+    if (!val || /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN)$/i.test(val)) {
+      return "";
+    }
+    return val;
+  };
+
   // 1. 解析维度表
   for (const b of bundles.filter((item) => item.role === "dimension")) {
     let parsedCount = 0;
     for (let i = 0; i < b.dataLines.length; i++) {
       const cols = parseCsvLine(b.dataLines[i]);
-      const rawId = (cols[b.colIdx.id] || "").trim();
+      const rawId = cleanCell(cols[b.colIdx.id]);
       if (!rawId) {
-        warnings.push(`维度表「${b.tableName}」第 ${i + 2} 行缺少主键值，已跳过`);
+        if (warnings.length < 25) {
+          warnings.push(`维度表「${b.tableName}」第 ${i + 2} 行缺少主键值，已跳过`);
+        }
         continue;
       }
       parsedCount++;
       const normId = rawId.toLowerCase();
       const existing = dimensionMap.get(normId) || { canonicalId: rawId };
-      if (b.colIdx.name >= 0 && cols[b.colIdx.name]?.trim()) {
-        existing.name = cols[b.colIdx.name].trim();
-      }
-      if (b.colIdx.owner >= 0 && cols[b.colIdx.owner]?.trim()) {
-        existing.owner = cols[b.colIdx.owner].trim();
-      }
-      if (b.colIdx.segment >= 0 && cols[b.colIdx.segment]?.trim()) {
-        existing.segment = cols[b.colIdx.segment].trim();
-      }
+      const dimName = b.colIdx.name >= 0 ? cleanCell(cols[b.colIdx.name]) : "";
+      const dimOwner = b.colIdx.owner >= 0 ? cleanCell(cols[b.colIdx.owner]) : "";
+      const dimSegment = b.colIdx.segment >= 0 ? cleanCell(cols[b.colIdx.segment]) : "";
+      if (dimName) existing.name = dimName;
+      if (dimOwner) existing.owner = dimOwner;
+      if (dimSegment) existing.segment = dimSegment;
       dimensionMap.set(normId, existing);
     }
 
@@ -350,10 +357,12 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
     for (let i = 0; i < b.dataLines.length; i++) {
       const cols = parseCsvLine(b.dataLines[i]);
-      const rawId = (cols[b.colIdx.id] || "").trim();
-      const rawPeriod = (cols[b.colIdx.period] || "").trim();
+      const rawId = cleanCell(cols[b.colIdx.id]);
+      const rawPeriod = cleanCell(cols[b.colIdx.period]);
       if (!rawId || !rawPeriod) {
-        warnings.push(`事实表「${b.tableName}」第 ${i + 2} 行缺少主键或周期字段，已跳过`);
+        if (warnings.length < 25) {
+          warnings.push(`事实表「${b.tableName}」第 ${i + 2} 行缺少主键或周期字段，已跳过`);
+        }
         continue;
       }
       const normPeriod = normalizePeriodLabel(rawPeriod);
@@ -361,9 +370,11 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       if (normPeriod.convertedFromDate) {
         dateBucketedTotal++;
       } else if (!normPeriod.isValidIsoWeek) {
-        warnings.push(
-          `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式`
-        );
+        if (warnings.length < 25) {
+          warnings.push(
+            `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式`
+          );
+        }
       }
       parsedCount++;
 
@@ -371,9 +382,9 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       const key = `${normId}::${period}`;
       const existing = localRows.get(key);
 
-      const rowName = b.colIdx.name >= 0 ? cols[b.colIdx.name]?.trim() || undefined : undefined;
-      const rowOwner = b.colIdx.owner >= 0 ? cols[b.colIdx.owner]?.trim() || undefined : undefined;
-      const rowSegment = b.colIdx.segment >= 0 ? cols[b.colIdx.segment]?.trim() || undefined : undefined;
+      const rowName = b.colIdx.name >= 0 ? cleanCell(cols[b.colIdx.name]) || undefined : undefined;
+      const rowOwner = b.colIdx.owner >= 0 ? cleanCell(cols[b.colIdx.owner]) || undefined : undefined;
+      const rowSegment = b.colIdx.segment >= 0 ? cleanCell(cols[b.colIdx.segment]) || undefined : undefined;
 
       const vals = {
         usage: b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0,

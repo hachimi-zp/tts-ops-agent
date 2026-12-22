@@ -208,10 +208,8 @@ function runWatchdogSelfTest(): void {
 
 function loadTableSpecAsCsv(filePath: string, sheetName?: string): { text: string; label: string } {
   if (/\.xlsx$/i.test(filePath)) {
-    const sheets = readXlsxFile(filePath);
-    const chosen = sheetName
-      ? sheets.find((s) => s.name === sheetName)
-      : sheets[0];
+    const sheets = readXlsxFile(filePath, sheetName ? { sheetNames: [sheetName] } : undefined);
+    const chosen = sheetName ? sheets.find((s) => s.name === sheetName) : sheets[0];
     if (!chosen) {
       throw new Error(
         `在 ${filePath} 中未找到 Sheet「${sheetName}」，可选 Sheet：${sheets.map((s) => s.name).join(", ")}`

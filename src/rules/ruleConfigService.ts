@@ -52,7 +52,7 @@ export function sanitizeRuleThresholds(
     highBurnUsageThreshold: clampNumber(
       input.highBurnUsageThreshold ?? input.highBurnCharsThreshold,
       base.highBurnUsageThreshold,
-      1_000,
+      1,
       100_000_000
     ),
     lowOutcomeThreshold: clampNumber(
@@ -110,25 +110,25 @@ export function sanitizeRuleThresholds(
     healthyUsageThreshold: clampNumber(
       input.healthyUsageThreshold ?? input.healthyCharsThreshold,
       base.healthyUsageThreshold,
-      1_000,
+      1,
       100_000_000
     ),
     healthyOutcomeThreshold: clampNumber(
       input.healthyOutcomeThreshold ?? input.healthyViewsThreshold,
       base.healthyOutcomeThreshold,
-      1_000,
+      1,
       100_000_000
     ),
     potentialMaxUsageThreshold: clampNumber(
       input.potentialMaxUsageThreshold ?? input.potentialMaxCharsThreshold,
       base.potentialMaxUsageThreshold,
-      1_000,
+      1,
       100_000_000
     ),
     potentialOutcomeThreshold: clampNumber(
       input.potentialOutcomeThreshold ?? input.potentialViewsThreshold,
       base.potentialOutcomeThreshold,
-      1_000,
+      1,
       100_000_000
     ),
   };

@@ -304,7 +304,10 @@ function renderEntityTable() {
     lowAdoptionRatePct: 25,
   };
 
-  tbody.innerHTML = list
+  const visibleCap = state.entityTableLimit || 200;
+  const visibleList = list.slice(0, visibleCap);
+
+  tbody.innerHTML = visibleList
     .map((c) => {
       const failBad =
         c.latest_submitted >= rules.minSubmittedForFailureRate &&
@@ -351,6 +354,21 @@ function renderEntityTable() {
     `;
     })
     .join("");
+
+  if (list.length > visibleList.length) {
+    tbody.insertAdjacentHTML(
+      "beforeend",
+      `<tr><td colspan="8" class="center" style="padding:12px;">
+        <button type="button" class="btn btn-outline btn-sm" id="loadMoreEntitiesBtn">
+          当前已展示前 ${visibleList.length} / ${list.length} 条 · 点击加载更多（+200）
+        </button>
+      </td></tr>`
+    );
+    document.getElementById("loadMoreEntitiesBtn")?.addEventListener("click", () => {
+      state.entityTableLimit = visibleCap + 200;
+      renderEntityTable();
+    });
+  }
 
   tbody.querySelectorAll(".clickable-row").forEach((tr) => {
     tr.addEventListener("click", () => {
@@ -1351,12 +1369,37 @@ function handleMultiCsvFilesSelected(fileList) {
         if (/\.xlsx$/i.test(file.name)) {
           const sheets = await extractXlsxSheetsFromFile(file);
           let loaded = 0;
+          let skippedSummary = 0;
           for (const s of sheets) {
             if (!s.csvText || !s.csvText.trim()) continue;
-            await addMultiTableFromText(`${file.name}#${s.name}`, s.csvText);
+            // 若单文件 Sheet 较多（>4），优先加载能识别出主键列的业务表，跳过纯汇总透视表避免干扰
+            if (sheets.length > 4 && s.inspected && !s.inspected.suggestedJoinKey) {
+              skippedSummary++;
+              continue;
+            }
+            if (s.inspected) {
+              state.multiTables.push({
+                uid: `tbl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                tableName: `${file.name}#${s.name}`,
+                csvText: s.csvText,
+                headers: s.inspected.headers || [],
+                rowCount: s.inspected.rowCount || 0,
+                role: s.inspected.suggestedRole || "auto",
+                joinKeyColumn: s.inspected.suggestedJoinKey || "",
+                periodColumn: s.inspected.suggestedPeriodColumn || "",
+                detectedMapping: s.inspected.detectedMapping || {},
+                customMapping: {},
+                showMapping: false,
+                editingText: false,
+              });
+            } else {
+              await addMultiTableFromText(`${file.name}#${s.name}`, s.csvText);
+            }
             loaded++;
           }
-          showToast(`已从 Excel「${file.name}」自动拆出 ${loaded} 张工作表！`, "success");
+          renderMultiTablesList();
+          const skipHint = skippedSummary > 0 ? `（已自动过滤 ${skippedSummary} 张无主键汇总透视表）` : "";
+          showToast(`已从 Excel「${file.name}」拆出 ${loaded} 张工作表${skipHint}！`, "success");
           return;
         }
         const { text, encoding } = await readCsvFileSmartBrowser(file);
@@ -1460,6 +1503,7 @@ function renderMultiTablesList() {
       const mappableFields = [
         ["name", "名称 (name)"],
         ["owner", "负责人 (owner)"],
+        ["segment", "客群分层 (segment)"],
         ["usage", "消耗量 (usage)"],
         ["outcome", "有效产出 (outcome)"],
         ["submitted", "发起数 (submitted)"],

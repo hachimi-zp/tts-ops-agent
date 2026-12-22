@@ -550,9 +550,14 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "POST" && pathname === "/api/import-xlsx/sheets") {
-        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const raw = await readRequestBody(req, 60 * 1024 * 1024);
         const body = raw
-          ? (JSON.parse(raw) as { fileName?: string; base64Data?: string })
+          ? (JSON.parse(raw) as {
+              fileName?: string;
+              base64Data?: string;
+              sheetNames?: string[];
+              maxRows?: number;
+            })
           : {};
         const base64Data = String(body.base64Data || "").trim();
         if (!base64Data) {
@@ -561,7 +566,10 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         }
         const fileName = String(body.fileName || "workbook.xlsx").trim();
         const buf = Buffer.from(base64Data, "base64");
-        const sheets = parseXlsxBuffer(buf).map((s) => {
+        const sheets = parseXlsxBuffer(buf, {
+          sheetNames: Array.isArray(body.sheetNames) ? body.sheetNames : undefined,
+          maxRows: typeof body.maxRows === "number" ? body.maxRows : undefined,
+        }).map((s) => {
           let inspected = null;
           if (s.csvText.trim()) {
             try {
@@ -595,7 +603,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "POST" && pathname === "/api/import-multi/preview") {
-        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const raw = await readRequestBody(req, 40 * 1024 * 1024);
         const body = raw ? (JSON.parse(raw) as MultiTableImportOptions) : { tables: [] };
         const preview = previewMultiTableImport(body);
         sendJson(res, 200, { ok: true, ...preview });
@@ -603,7 +611,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "POST" && pathname === "/api/import-multi") {
-        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const raw = await readRequestBody(req, 40 * 1024 * 1024);
         const body = raw ? (JSON.parse(raw) as MultiTableImportOptions) : { tables: [] };
         const result = importMultiTables(body);
         const ack = router.dispatchWeeklyInspection("manual");
