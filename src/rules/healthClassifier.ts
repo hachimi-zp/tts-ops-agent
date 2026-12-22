@@ -7,10 +7,14 @@ import type {
   MemoryRuleRow,
   RiskTag,
   RuleThresholds,
+  SegmentRulePolicy,
   UsageRow,
 } from "../types.js";
 import { DEFAULT_DOMAIN_PROFILE } from "./domainProfileService.js";
-import { DEFAULT_RULE_THRESHOLDS } from "./ruleConfigService.js";
+import {
+  DEFAULT_RULE_THRESHOLDS,
+  resolveThresholdsForSegment,
+} from "./ruleConfigService.js";
 import { isNextIsoWeek, isoWeekToDateRange, parseIsoWeek } from "./weekUtils.js";
 
 /**
@@ -102,7 +106,8 @@ export function evaluateEntities(
   memoryRules: MemoryRuleRow[],
   specifiedPeriod?: string,
   thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS,
-  domain: DomainProfile = DEFAULT_DOMAIN_PROFILE
+  domain: DomainProfile = DEFAULT_DOMAIN_PROFILE,
+  segmentPolicies: SegmentRulePolicy[] = []
 ): { periodLabel: string; evaluations: EntityEvaluation[] } {
   if (rows.length === 0) {
     return { periodLabel: specifiedPeriod || "N/A", evaluations: [] };
@@ -172,7 +177,10 @@ export function evaluateEntities(
     const adoptionRateDelta =
       prevAdoptionRate !== null ? Number((adoptionRate - prevAdoptionRate).toFixed(1)) : null;
 
-    // 统计连续高耗低产周期数（严格校验相邻 ISO 周次连续性）
+    const entitySegment = (latest.segment || "Standard").trim() || "Standard";
+    const effThresholds = resolveThresholdsForSegment(entitySegment, thresholds, segmentPolicies);
+
+    // 统计连续高耗低产周期数（严格校验相邻 ISO 周次连续性，使用该客群分层生效阈值）
     let consecutiveAnomalyPeriods = 0;
     for (let i = historyRows.length - 1; i >= 0; i--) {
       const item = historyRows[i];
@@ -182,18 +190,27 @@ export function evaluateEntities(
       ) {
         break;
       }
-      if (isHighBurnLowOutcome(item.usage, item.outcome, thresholds)) {
+      if (isHighBurnLowOutcome(item.usage, item.outcome, effThresholds)) {
         consecutiveAnomalyPeriods++;
       } else {
         break;
       }
     }
 
-    // 并行评估三类风险信号并生成多标签
-    const highFailure = isHighFailureRate(latestSubmitted, latestFailed, thresholds);
-    const lowAdoption = isLowAdoptionRate(latestSucceeded, latestAdopted, thresholds);
+    // 并行评估三类静态阈值风险 + 周环比突变风险（Delta Anomaly）
+    const highFailure = isHighFailureRate(latestSubmitted, latestFailed, effThresholds);
+    const lowAdoption = isLowAdoptionRate(latestSucceeded, latestAdopted, effThresholds);
+    const failureDeltaSpike =
+      failureRateDelta !== null &&
+      latestSubmitted >= effThresholds.minSubmittedForFailureRate &&
+      failureRateDelta >= effThresholds.failureRateJumpAlertPct;
+    const adoptionDeltaDrop =
+      adoptionRateDelta !== null &&
+      latestSucceeded >= effThresholds.minSucceededForAdoptionRate &&
+      adoptionRateDelta <= -effThresholds.adoptionRateDropAlertPct;
+
     const riskTags: RiskTag[] = [];
-    if (consecutiveAnomalyPeriods >= thresholds.shutdownConsecutivePeriods) {
+    if (consecutiveAnomalyPeriods >= effThresholds.shutdownConsecutivePeriods) {
       riskTags.push("资源空耗-连续异常");
     } else if (consecutiveAnomalyPeriods >= 1) {
       riskTags.push("资源空耗-首次预警");
@@ -204,12 +221,15 @@ export function evaluateEntities(
     if (lowAdoption) {
       riskTags.push("低采纳Badcase");
     }
+    if (failureDeltaSpike || adoptionDeltaDrop) {
+      riskTags.push("环比突变预警");
+    }
 
     // 判定主原始健康度分级与主流失信号
     let rawTier: HealthTier;
     let churnRiskSignal: ChurnRiskSignal = "无明显风险";
 
-    if (consecutiveAnomalyPeriods >= thresholds.shutdownConsecutivePeriods) {
+    if (consecutiveAnomalyPeriods >= effThresholds.shutdownConsecutivePeriods) {
       rawTier = "建议关停";
       churnRiskSignal = "资源空耗风险";
     } else if (consecutiveAnomalyPeriods >= 1) {
@@ -222,13 +242,13 @@ export function evaluateEntities(
       rawTier = "低采纳预警";
       churnRiskSignal = "效果不满/Badcase流失风险";
     } else if (
-      latest.usage >= thresholds.healthyUsageThreshold &&
-      latest.outcome >= thresholds.healthyOutcomeThreshold
+      latest.usage >= effThresholds.healthyUsageThreshold &&
+      latest.outcome >= effThresholds.healthyOutcomeThreshold
     ) {
       rawTier = "健康高产";
     } else if (
-      latest.usage < thresholds.potentialMaxUsageThreshold &&
-      latest.outcome >= thresholds.potentialOutcomeThreshold
+      latest.usage < effThresholds.potentialMaxUsageThreshold &&
+      latest.outcome >= effThresholds.potentialOutcomeThreshold
     ) {
       rawTier = "潜力观察";
     } else {
@@ -326,6 +346,17 @@ export function evaluateEntities(
       }
     }
 
+    if (failureDeltaSpike && !highFailure) {
+      secondaryRiskNotes.push(
+        `失败率周环比暴涨 +${failureRateDelta}pp（当前 ${failureRate}%，虽未达绝对阈值仍需提前介入）`
+      );
+    }
+    if (adoptionDeltaDrop && !lowAdoption) {
+      secondaryRiskNotes.push(
+        `${domain.adoptionRateLabel}周环比骤降 ${adoptionRateDelta}pp（当前 ${adoptionRate}%，建议提前抽检效果波动）`
+      );
+    }
+
     if (secondaryRiskNotes.length > 0) {
       recommendedAction += `；⚠️ 并发风险：${secondaryRiskNotes.join("；")}`;
     }
@@ -334,6 +365,7 @@ export function evaluateEntities(
       id: entityId,
       name: latest.name,
       owner: latest.owner,
+      segment: entitySegment,
       latest_period: latest.period,
       latest_usage: latest.usage,
       latest_outcome: latest.outcome,

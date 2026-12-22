@@ -3,6 +3,7 @@ export interface UsageRow {
   id: string;
   name: string;
   owner: string;
+  segment?: string;
   period: string;
   usage: number;
   outcome: number;
@@ -59,7 +60,8 @@ export type RiskTag =
   | "资源空耗-连续异常"
   | "资源空耗-首次预警"
   | "硬失败预警"
-  | "低采纳Badcase";
+  | "低采纳Badcase"
+  | "环比突变预警";
 
 export type DomainPresetId = "general_ai_api" | "aigc_media" | "enterprise_saas" | "custom";
 
@@ -91,16 +93,25 @@ export interface RuleThresholds {
   highFailureRatePct: number;
   minSucceededForAdoptionRate: number;
   lowAdoptionRatePct: number;
+  failureRateJumpAlertPct: number;
+  adoptionRateDropAlertPct: number;
   healthyUsageThreshold: number;
   healthyOutcomeThreshold: number;
   potentialMaxUsageThreshold: number;
   potentialOutcomeThreshold: number;
 }
 
+export interface SegmentRulePolicy {
+  segment: string;
+  thresholds: Partial<RuleThresholds>;
+  updatedAt?: string;
+}
+
 export interface EntityEvaluation {
   id: string;
   name: string;
   owner: string;
+  segment: string;
   latest_period: string;
   latest_usage: number;
   latest_outcome: number;

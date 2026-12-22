@@ -7,6 +7,8 @@ import type {
   RuleThresholds,
 } from "../types.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
+import { addWeeksToLabel } from "./memoryService.js";
+import type { PendingAgentAction } from "./sessionService.js";
 
 export interface OpsToolContext {
   periodLabel: string;
@@ -159,11 +161,186 @@ export const OPS_AGENT_TOOLS: OpenAI.Chat.Completions.ChatCompletionTool[] = [
   },
 ];
 
+/**
+ * 写操作提案工具（Human-in-the-loop：先生成结构化待确认动作，待用户确认后再真正落库执行）
+ */
+export const OPS_WRITE_PROPOSAL_TOOLS: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "propose_memory_rule",
+      description:
+        "提议为某个主体写入跨周期业务记忆（宽限期防误杀 grace_period 或干预复测观察 intervention_watch）。不会立即写库，而是返回待确认方案由用户确认。",
+      parameters: {
+        type: "object",
+        properties: {
+          target_id: {
+            type: "string",
+            description: "目标主体唯一 ID（可先通过 get_entity_detail 或 list_entities_by_tier 查得）",
+          },
+          rule_type: {
+            type: "string",
+            enum: ["grace_period", "intervention_watch"],
+            description: "规则类型：grace_period=宽限防误杀，intervention_watch=Badcase/高失败干预复测观察",
+          },
+          weeks: {
+            type: "integer",
+            description: "宽限或观察周数（默认 2）",
+          },
+          valid_until: {
+            type: "string",
+            description: "可选：明确截止周次（YYYY-Www）或日期（YYYY-MM-DD）",
+          },
+          reason: {
+            type: "string",
+            description: "业务备注或干预排查动作说明",
+          },
+        },
+        required: ["target_id", "rule_type", "reason"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "propose_delete_memory",
+      description: "提议删除指定 ID 的跨周期记忆规则（返回待用户确认方案）。",
+      parameters: {
+        type: "object",
+        properties: {
+          rule_id: { type: "integer", description: "要删除的记忆规则数字 ID" },
+        },
+        required: ["rule_id"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "propose_trigger_inspection",
+      description: "提议立即派发一次后台周期巡检工单（返回待用户确认方案）。",
+      parameters: {
+        type: "object",
+        properties: {
+          target_period: {
+            type: "string",
+            description: "可选：指定巡检周期（如 2026-W10），留空默认最新周期",
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+export const OPS_UNIFIED_TOOLS: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  ...OPS_AGENT_TOOLS,
+  ...OPS_WRITE_PROPOSAL_TOOLS,
+];
+
+/**
+ * 将写提案工具参数转化为标准 PendingAgentAction（不产生写副作用）
+ */
+export function buildWriteProposalFromTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: OpsToolContext
+): { pendingAction?: PendingAgentAction; toolResponse: Record<string, unknown> } {
+  if (toolName === "propose_memory_rule") {
+    const rawId = String(args.target_id || "").trim();
+    const matched = ctx.evaluations.find(
+      (e) => e.id.toLowerCase() === rawId.toLowerCase() || e.name === rawId
+    );
+    if (!matched) {
+      return {
+        toolResponse: {
+          ok: false,
+          error: `未在当前目录中找到主体「${rawId}」，请先调用 list_entities_by_tier 或 get_entity_detail 确认准确 ID。`,
+        },
+      };
+    }
+    const ruleType =
+      args.rule_type === "intervention_watch" ? "intervention_watch" : "grace_period";
+    const weeksNum = Number(args.weeks);
+    const weeks = Number.isFinite(weeksNum) && weeksNum >= 1 && weeksNum <= 12 ? Math.round(weeksNum) : 2;
+    const validUntil =
+      typeof args.valid_until === "string" && args.valid_until.trim()
+        ? args.valid_until.trim()
+        : addWeeksToLabel(ctx.periodLabel, weeks);
+    const reason = String(args.reason || "").trim() || "运营录入跨周期规则";
+    const typeLabel = ruleType === "intervention_watch" ? "干预复测观察" : "宽限期防误杀";
+    const pendingAction: PendingAgentAction = {
+      actionType: "add_memory",
+      target_id: matched.id,
+      target_name: matched.name,
+      rule_type: ruleType,
+      valid_until: validUntil,
+      reason,
+      summary: `为「${matched.name} (${matched.id})」写入【${typeLabel}】记忆（截止 ${validUntil}，备注：${reason}）`,
+    };
+    return {
+      pendingAction,
+      toolResponse: {
+        ok: true,
+        status: "awaiting_user_confirmation",
+        proposal: pendingAction,
+      },
+    };
+  }
+
+  if (toolName === "propose_delete_memory") {
+    const ruleId = Number(args.rule_id);
+    if (!Number.isFinite(ruleId) || ruleId <= 0) {
+      return { toolResponse: { ok: false, error: "无效的 rule_id" } };
+    }
+    const pendingAction: PendingAgentAction = {
+      actionType: "delete_memory",
+      delete_id: Math.round(ruleId),
+      summary: `删除跨周期记忆规则 #${Math.round(ruleId)}`,
+    };
+    return {
+      pendingAction,
+      toolResponse: {
+        ok: true,
+        status: "awaiting_user_confirmation",
+        proposal: pendingAction,
+      },
+    };
+  }
+
+  if (toolName === "propose_trigger_inspection") {
+    const targetPeriod =
+      typeof args.target_period === "string" && args.target_period.trim()
+        ? args.target_period.trim()
+        : undefined;
+    const pendingAction: PendingAgentAction = {
+      actionType: "trigger_inspection",
+      target_period: targetPeriod,
+      summary: targetPeriod
+        ? `立即触发 ${targetPeriod} 周期全链路巡检`
+        : "立即触发最新周期全链路巡检",
+    };
+    return {
+      pendingAction,
+      toolResponse: {
+        ok: true,
+        status: "awaiting_user_confirmation",
+        proposal: pendingAction,
+      },
+    };
+  }
+
+  return { toolResponse: { ok: false, error: `未知写提案工具：${toolName}` } };
+}
+
 function compactEntity(e: EntityEvaluation) {
   return {
     id: e.id,
     name: e.name,
     owner: e.owner,
+    segment: e.segment,
     usage: e.latest_usage,
     outcome: e.latest_outcome,
     submitted: e.latest_submitted,

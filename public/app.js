@@ -6,6 +6,7 @@ const state = {
   csvModalTab: "single", // "single" | "multi"
   multiTables: [],
   importTemplates: [],
+  chatSessionId: `web_${Date.now()}`,
   pollingTimer: null,
 };
 
@@ -316,10 +317,14 @@ function renderEntityTable() {
         secondaryNotes.length > 0
           ? `<div class="secondary-risk-pill" title="${escapeHtml(secondaryNotes.join("；"))}">⚠️ +${secondaryNotes.length} 项并发风险</div>`
           : "";
+      const segPill =
+        c.segment && c.segment !== "Standard"
+          ? ` <span class="badge badge-potential" style="font-size:10px;padding:1px 6px;">${escapeHtml(c.segment)}</span>`
+          : "";
       return `
       <tr class="clickable-row" data-entity-id="${escapeHtml(c.id)}" title="点击查看近 4 期趋势图与快捷记忆操作">
         <td>
-          <div class="customer-name">${escapeHtml(c.name)}</div>
+          <div class="customer-name">${escapeHtml(c.name)}${segPill}</div>
           <span class="ak-code">${escapeHtml(c.id)}</span>
         </td>
         <td>${escapeHtml(c.owner)}</td>
@@ -852,19 +857,26 @@ async function triggerInspection() {
   }
 }
 
-async function sendChatMessage(message) {
-  const text = message.trim();
-  if (!text) return;
+async function sendChatMessage(message, extraOpts = {}) {
+  const text = String(message || "").trim();
+  if (!text && !extraOpts.confirmPending && !extraOpts.cancelPending) return;
 
-  appendChatMessage("user", text);
-  const inputEl = document.getElementById("chatInput");
-  inputEl.value = "";
+  if (text) {
+    appendChatMessage("user", text);
+    const inputEl = document.getElementById("chatInput");
+    inputEl.value = "";
+  }
 
   try {
     const resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text }),
+      body: JSON.stringify({
+        message: text,
+        sessionId: state.chatSessionId,
+        confirmPending: Boolean(extraOpts.confirmPending),
+        cancelPending: Boolean(extraOpts.cancelPending),
+      }),
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
@@ -877,9 +889,21 @@ async function sendChatMessage(message) {
         : "";
     appendChatMessage("agent", `${data.reply}${toolTraceLine}`);
 
-    if (data.intent === "add_memory" || data.intent === "delete_memory" || data.intent === "purge_expired_memory") {
-      showToast("业务记忆库已更新，正在刷新分级...", "success");
+    if (data.pendingAction) {
+      appendPendingActionConfirmCard(data.pendingAction);
+    }
+
+    if (
+      data.intent === "add_memory" ||
+      data.intent === "delete_memory" ||
+      data.intent === "purge_expired_memory" ||
+      data.intent === "confirm_action"
+    ) {
+      showToast("操作已生效，正在刷新看板...", "success");
       await fetchDashboard();
+      if (data.taskAck?.taskId) {
+        await pollUntilTaskComplete(data.taskAck.taskId, "巡检完成，报告已更新！");
+      }
     } else if (data.intent === "trigger_inspection" && data.taskAck?.taskId) {
       await pollUntilTaskComplete(data.taskAck.taskId, "巡检完成，报告已更新！");
     }
@@ -887,6 +911,32 @@ async function sendChatMessage(message) {
     appendChatMessage("agent", `❌ 处理失败：${err.message}`);
     showToast(err.message, "error");
   }
+}
+
+function appendPendingActionConfirmCard(action) {
+  const container = document.getElementById("chatMessages");
+  const card = document.createElement("div");
+  card.className = "chat-bubble chat-bubble-agent";
+  card.innerHTML = `
+    <div class="bubble-author">⚡ 待确认写操作（Human-in-the-loop）</div>
+    <div class="bubble-body">
+      <div>${escapeHtml(action.summary || "确认执行此操作？")}</div>
+      <div style="margin-top:8px;display:flex;gap:8px;">
+        <button type="button" class="btn btn-primary btn-sm confirm-action-btn">✅ 确认执行</button>
+        <button type="button" class="btn btn-outline btn-sm cancel-action-btn">✕ 取消</button>
+      </div>
+    </div>
+  `;
+  card.querySelector(".confirm-action-btn").addEventListener("click", () => {
+    card.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    void sendChatMessage("", { confirmPending: true });
+  });
+  card.querySelector(".cancel-action-btn").addEventListener("click", () => {
+    card.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    void sendChatMessage("", { cancelPending: true });
+  });
+  container.appendChild(card);
+  container.scrollTop = container.scrollHeight;
 }
 
 async function deleteMemoryRule(id) {
@@ -1270,18 +1320,52 @@ async function readCsvFileSmartBrowser(file) {
   }
 }
 
+async function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function extractXlsxSheetsFromFile(file) {
+  const buf = await file.arrayBuffer();
+  const base64Data = await arrayBufferToBase64(buf);
+  const resp = await fetch("/api/import-xlsx/sheets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fileName: file.name, base64Data }),
+  });
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) throw new Error(data.error || `解析 Excel ${file.name} 失败`);
+  return data.sheets || [];
+}
+
 function handleMultiCsvFilesSelected(fileList) {
   const files = Array.from(fileList || []);
   for (const file of files) {
     void (async () => {
       try {
+        if (/\.xlsx$/i.test(file.name)) {
+          const sheets = await extractXlsxSheetsFromFile(file);
+          let loaded = 0;
+          for (const s of sheets) {
+            if (!s.csvText || !s.csvText.trim()) continue;
+            await addMultiTableFromText(`${file.name}#${s.name}`, s.csvText);
+            loaded++;
+          }
+          showToast(`已从 Excel「${file.name}」自动拆出 ${loaded} 张工作表！`, "success");
+          return;
+        }
         const { text, encoding } = await readCsvFileSmartBrowser(file);
         await addMultiTableFromText(file.name, text);
         if (encoding === "gb18030") {
           showToast(`已自动识别 GBK/GB18030 编码并无乱码读取 ${file.name}`, "success");
         }
-      } catch {
-        showToast(`读取 ${file.name} 失败`, "error");
+      } catch (err) {
+        showToast(err.message || `读取 ${file.name} 失败`, "error");
       }
     })();
   }
@@ -1705,10 +1789,29 @@ async function executeMultiTableImport() {
   }
 }
 
+let loadedSingleXlsxSheets = [];
+
 function handleCsvFileSelected(file) {
   if (!file) return;
+  const sheetBar = document.getElementById("singleXlsxSheetBar");
+  const sheetSel = document.getElementById("singleXlsxSheetSelect");
   void (async () => {
     try {
+      if (/\.xlsx$/i.test(file.name)) {
+        const sheets = await extractXlsxSheetsFromFile(file);
+        loadedSingleXlsxSheets = sheets;
+        if (sheets.length === 0) throw new Error("该 Excel 未包含有效工作表");
+        sheetSel.innerHTML = sheets
+          .map((s, idx) => `<option value="${idx}">${escapeHtml(s.name)}（${s.rowCount} 行）</option>`)
+          .join("");
+        sheetBar.classList.toggle("hidden", sheets.length <= 1);
+        document.getElementById("csvPasteArea").value = sheets[0].csvText || "";
+        document.getElementById("csvFileNameHint").textContent = `已加载 Excel：${file.name}（共 ${sheets.length} 个 Sheet，当前：${sheets[0].name}）`;
+        showToast(`已解析 Excel ${file.name}，当前预览 Sheet「${sheets[0].name}」`, "success");
+        return;
+      }
+      loadedSingleXlsxSheets = [];
+      sheetBar.classList.add("hidden");
       const { text, encoding } = await readCsvFileSmartBrowser(file);
       document.getElementById("csvPasteArea").value = text;
       document.getElementById("csvFileNameHint").textContent = `已加载文件：${file.name}（${(
@@ -1720,8 +1823,8 @@ function handleCsvFileSelected(file) {
           : `已读取 ${file.name}，确认无误后点击导入`,
         "success"
       );
-    } catch {
-      showToast("读取本地 CSV 文件失败", "error");
+    } catch (err) {
+      showToast(err.message || "读取本地文件失败", "error");
     }
   })();
 }
@@ -1795,12 +1898,84 @@ function openRulesModal() {
     document.getElementById("ruleMinSubmitted").value = r.minSubmittedForFailureRate;
     document.getElementById("ruleLowAdoptPct").value = r.lowAdoptionRatePct;
     document.getElementById("ruleMinSucceeded").value = r.minSucceededForAdoptionRate;
+    document.getElementById("ruleFailJumpPct").value = r.failureRateJumpAlertPct ?? 15;
+    document.getElementById("ruleAdoptDropPct").value = r.adoptionRateDropAlertPct ?? 25;
     document.getElementById("ruleHealthyUsage").value = r.healthyUsageThreshold;
     document.getElementById("ruleHealthyOutcome").value = r.healthyOutcomeThreshold;
     document.getElementById("rulePotentialMaxUsage").value = r.potentialMaxUsageThreshold;
     document.getElementById("rulePotentialOutcome").value = r.potentialOutcomeThreshold;
   }
+  renderSegmentPoliciesList();
   document.getElementById("rulesModal").classList.remove("hidden");
+}
+
+function renderSegmentPoliciesList() {
+  const box = document.getElementById("segmentPoliciesList");
+  if (!box) return;
+  const policies = state.dashboard?.segmentPolicies || [];
+  if (policies.length === 0) {
+    box.innerHTML = '<div class="metric-sub">暂无客群分层专属覆盖（所有主体均按全局阈值判定）</div>';
+    return;
+  }
+  box.innerHTML = policies
+    .map(
+      (p) => `
+      <div class="segment-policy-item">
+        <span><strong>${escapeHtml(p.segment)}</strong>：<code>${escapeHtml(JSON.stringify(p.thresholds))}</code></span>
+        <button type="button" class="btn btn-danger-ghost del-seg-btn" data-seg="${escapeHtml(p.segment)}">删除</button>
+      </div>`
+    )
+    .join("");
+  box.querySelectorAll(".del-seg-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const seg = btn.dataset.seg;
+      if (!seg) return;
+      try {
+        const resp = await fetch(`/api/rules/segments/${encodeURIComponent(seg)}`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "删除分层失败");
+        showToast(data.message, "success");
+        await fetchDashboard();
+        renderSegmentPoliciesList();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+}
+
+async function saveSegmentPolicyFromModal() {
+  const seg = document.getElementById("segNameInput").value.trim();
+  const highBurn = document.getElementById("segHighBurnInput").value.trim();
+  const failPct = document.getElementById("segFailPctInput").value.trim();
+  if (!seg) {
+    showToast("请输入客群分层名称（如 KA 或 Trial）", "error");
+    return;
+  }
+  const thresholds = {};
+  if (highBurn) thresholds.highBurnUsageThreshold = Number(highBurn);
+  if (failPct) thresholds.highFailureRatePct = Number(failPct);
+  if (Object.keys(thresholds).length === 0) {
+    showToast("请至少填写一项分层覆盖阈值", "error");
+    return;
+  }
+  try {
+    const resp = await fetch("/api/rules/segments", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ segment: seg, thresholds }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "保存分层策略失败");
+    document.getElementById("segNameInput").value = "";
+    document.getElementById("segHighBurnInput").value = "";
+    document.getElementById("segFailPctInput").value = "";
+    showToast(data.message, "success");
+    await fetchDashboard();
+    renderSegmentPoliciesList();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 function closeRulesModal() {
@@ -1816,6 +1991,8 @@ async function saveRuleThresholds() {
     minSubmittedForFailureRate: Number(document.getElementById("ruleMinSubmitted").value),
     lowAdoptionRatePct: Number(document.getElementById("ruleLowAdoptPct").value),
     minSucceededForAdoptionRate: Number(document.getElementById("ruleMinSucceeded").value),
+    failureRateJumpAlertPct: Number(document.getElementById("ruleFailJumpPct").value),
+    adoptionRateDropAlertPct: Number(document.getElementById("ruleAdoptDropPct").value),
     healthyUsageThreshold: Number(document.getElementById("ruleHealthyUsage").value),
     healthyOutcomeThreshold: Number(document.getElementById("ruleHealthyOutcome").value),
     potentialMaxUsageThreshold: Number(document.getElementById("rulePotentialMaxUsage").value),
@@ -2066,6 +2243,7 @@ function initEvents() {
   document.getElementById("rulesModalClose").addEventListener("click", closeRulesModal);
   document.getElementById("rulesSaveBtn").addEventListener("click", () => void saveRuleThresholds());
   document.getElementById("rulesResetBtn").addEventListener("click", () => void resetRulesToDefault());
+  document.getElementById("segSaveBtn").addEventListener("click", () => void saveSegmentPolicyFromModal());
   document.getElementById("rulesModal").addEventListener("click", (e) => {
     if (e.target.id === "rulesModal") closeRulesModal();
   });
@@ -2124,6 +2302,14 @@ function initEvents() {
   fileInput.addEventListener("change", (e) => {
     const file = e.target.files?.[0];
     if (file) handleCsvFileSelected(file);
+  });
+  document.getElementById("singleXlsxSheetSelect").addEventListener("change", (e) => {
+    const idx = Number(e.target.value);
+    const s = loadedSingleXlsxSheets[idx];
+    if (s) {
+      document.getElementById("csvPasteArea").value = s.csvText || "";
+      showToast(`已切换至工作表「${s.name}」（${s.rowCount} 行）`, "success");
+    }
   });
   dropzone.addEventListener("dragover", (e) => {
     e.preventDefault();

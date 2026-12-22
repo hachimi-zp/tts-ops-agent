@@ -249,10 +249,15 @@
           </div>
 
           <div class="dropzone" id="csvDropzone">
-            <input type="file" id="csvFileInput" accept=".csv,text/csv" class="hidden-file-input" />
+            <input type="file" id="csvFileInput" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="hidden-file-input" />
             <div class="dropzone-icon">📂</div>
-            <div class="dropzone-title">将 CSV 文件拖拽到此处，或 <span class="dropzone-link">点击选择本地文件</span></div>
-            <div class="dropzone-sub" id="csvFileNameHint">未选择文件（也可以直接在下方文本框粘贴 CSV 内容）</div>
+            <div class="dropzone-title">将 CSV / Excel (.xlsx) 文件拖拽到此处，或 <span class="dropzone-link">点击选择本地文件</span></div>
+            <div class="dropzone-sub" id="csvFileNameHint">支持 UTF-8 / GBK CSV 与多 Sheet .xlsx（也可以直接粘贴内容）</div>
+          </div>
+
+          <div id="singleXlsxSheetBar" class="multi-template-bar hidden">
+            <label class="form-label" style="margin:0;" for="singleXlsxSheetSelect">📊 选择 Excel Sheet：</label>
+            <select id="singleXlsxSheetSelect" class="text-input" style="max-width:260px;"></select>
           </div>
 
           <label class="form-label" for="csvPasteArea" style="margin-top:12px;">CSV 内容预览 / 直接粘贴</label>
@@ -294,9 +299,9 @@
           </div>
 
           <div class="dropzone dropzone-compact" id="multiCsvDropzone">
-            <input type="file" id="multiCsvFileInput" accept=".csv,text/csv" multiple class="hidden-file-input" />
-            <div class="dropzone-title">📂 拖拽或 <span class="dropzone-link">一次选择多张 CSV 文件</span>（自动识别 UTF-8 / GBK 与自然日期）</div>
-            <div class="dropzone-sub">例如同时选择：客户与BD表.csv + 制作漏斗表.csv + 算力消耗表.csv</div>
+            <input type="file" id="multiCsvFileInput" accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple class="hidden-file-input" />
+            <div class="dropzone-title">📂 拖拽或 <span class="dropzone-link">一次选择多张 CSV / Excel (.xlsx) 文件</span>（单份多 Sheet Excel 自动拆表！）</div>
+            <div class="dropzone-sub">自动识别 UTF-8 / GBK 与自然日期；同一 Excel 的多个 Sheet 可直接按主键关联</div>
           </div>
 
           <div class="multi-template-bar" id="multiTemplateBar">
@@ -473,6 +478,14 @@
             <input type="number" id="ruleMinSucceeded" class="text-input" min="1" step="1" />
           </div>
           <div class="rule-field">
+            <label class="form-label" for="ruleFailJumpPct">周环比突变：失败率暴涨预警（&ge; +pp）</label>
+            <input type="number" id="ruleFailJumpPct" class="text-input" min="1" max="100" step="1" />
+          </div>
+          <div class="rule-field">
+            <label class="form-label" for="ruleAdoptDropPct">周环比突变：采纳率骤降预警（&ge; -pp）</label>
+            <input type="number" id="ruleAdoptDropPct" class="text-input" min="1" max="100" step="1" />
+          </div>
+          <div class="rule-field">
             <label class="form-label" for="ruleHealthyUsage">健康高产消耗下限（&ge;）</label>
             <input type="number" id="ruleHealthyUsage" class="text-input" min="1000" step="10000" />
           </div>
@@ -487,6 +500,19 @@
           <div class="rule-field">
             <label class="form-label" for="rulePotentialOutcome">潜力观察产出下限（&ge;）</label>
             <input type="number" id="rulePotentialOutcome" class="text-input" min="1000" step="5000" />
+          </div>
+        </div>
+
+        <div class="segment-policy-box">
+          <div class="segment-policy-head">
+            <strong>🏷️ 客群分层差异化阈值（如 KA / SMB / Trial，未填项自动继承全局）</strong>
+          </div>
+          <div id="segmentPoliciesList" class="segment-policies-list"></div>
+          <div class="segment-add-grid">
+            <input type="text" id="segNameInput" class="text-input" placeholder="分层名，如 KA 或 Trial" />
+            <input type="number" id="segHighBurnInput" class="text-input" placeholder="空耗消耗下限 (可选)" />
+            <input type="number" id="segFailPctInput" class="text-input" placeholder="高失败率 % (可选)" />
+            <button type="button" id="segSaveBtn" class="btn btn-outline btn-sm">＋ 保存分层覆盖</button>
           </div>
         </div>
       </div>

@@ -42,6 +42,7 @@ export interface MergedUsageRecord {
   id: string;
   name: string;
   owner: string;
+  segment: string;
   period: string;
   usage: number;
   outcome: number;
@@ -85,6 +86,7 @@ const ALL_CANONICAL_FIELDS: CanonicalField[] = [
   "id",
   "name",
   "owner",
+  "segment",
   "period",
   "usage",
   "outcome",
@@ -266,6 +268,7 @@ interface DimensionRecord {
   canonicalId: string;
   name?: string;
   owner?: string;
+  segment?: string;
 }
 
 interface FactAccumulator {
@@ -274,6 +277,7 @@ interface FactAccumulator {
   period: string;
   name?: string;
   owner?: string;
+  segment?: string;
   usage: number;
   outcome: number;
   submitted: number;
@@ -322,6 +326,9 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       if (b.colIdx.owner >= 0 && cols[b.colIdx.owner]?.trim()) {
         existing.owner = cols[b.colIdx.owner].trim();
       }
+      if (b.colIdx.segment >= 0 && cols[b.colIdx.segment]?.trim()) {
+        existing.segment = cols[b.colIdx.segment].trim();
+      }
       dimensionMap.set(normId, existing);
     }
 
@@ -366,6 +373,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
       const rowName = b.colIdx.name >= 0 ? cols[b.colIdx.name]?.trim() || undefined : undefined;
       const rowOwner = b.colIdx.owner >= 0 ? cols[b.colIdx.owner]?.trim() || undefined : undefined;
+      const rowSegment = b.colIdx.segment >= 0 ? cols[b.colIdx.segment]?.trim() || undefined : undefined;
 
       const vals = {
         usage: b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0,
@@ -383,11 +391,13 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           period,
           name: rowName,
           owner: rowOwner,
+          segment: rowSegment,
           ...vals,
         });
       } else if (b.aggregateDuplicates) {
         if (rowName) existing.name = rowName;
         if (rowOwner) existing.owner = rowOwner;
+        if (rowSegment) existing.segment = rowSegment;
         for (const nf of NUMERIC_FIELDS) {
           if (b.presentFields.has(nf)) {
             existing[nf] += vals[nf];
@@ -400,6 +410,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           period,
           name: rowName || existing.name,
           owner: rowOwner || existing.owner,
+          segment: rowSegment || existing.segment,
           ...vals,
         });
       }
@@ -413,6 +424,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       } else {
         if (b.presentFields.has("name") && local.name) globalRec.name = local.name;
         if (b.presentFields.has("owner") && local.owner) globalRec.owner = local.owner;
+        if (b.presentFields.has("segment") && local.segment) globalRec.segment = local.segment;
         for (const nf of NUMERIC_FIELDS) {
           if (b.presentFields.has(nf)) {
             if (b.aggregateDuplicates) {
@@ -443,9 +455,9 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   if (factMap.size === 0 && dimensionMap.size > 0) {
     const db = getDb();
     const existingIdsRows = db
-      .prepare("SELECT DISTINCT id, name, owner FROM usage_metrics_weekly")
-      .all() as unknown as Array<{ id: string; name: string; owner: string }>;
-    const existingByNorm = new Map<string, { id: string; name: string; owner: string }>();
+      .prepare("SELECT DISTINCT id, name, owner, segment FROM usage_metrics_weekly")
+      .all() as unknown as Array<{ id: string; name: string; owner: string; segment: string }>;
+    const existingByNorm = new Map<string, { id: string; name: string; owner: string; segment: string }>();
     for (const r of existingIdsRows) {
       existingByNorm.set(r.id.toLowerCase(), r);
     }
@@ -462,6 +474,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           id: ex.id,
           name: dim.name || ex.name,
           owner: dim.owner || ex.owner,
+          segment: dim.segment || ex.segment || "Standard",
           period: "(更新历史周期)",
           usage: 0,
           outcome: 0,
@@ -523,6 +536,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     const finalId = dim?.canonicalId || fact.canonicalId;
     const finalName = dim?.name || fact.name || finalId;
     const finalOwner = dim?.owner || fact.owner || "未分配";
+    const finalSegment = dim?.segment || fact.segment || "Standard";
 
     let submitted = fact.submitted;
     let failed = fact.failed;
@@ -563,6 +577,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       id: finalId,
       name: finalName,
       owner: finalOwner,
+      segment: finalSegment,
       period: fact.period,
       usage: fact.usage,
       outcome: fact.outcome,
@@ -645,7 +660,8 @@ export function importMultiTables(
     const updateUsageNameOwner = db.prepare(`
       UPDATE usage_metrics_weekly
       SET name = COALESCE(?, name),
-          owner = COALESCE(?, owner)
+          owner = COALESCE(?, owner),
+          segment = COALESCE(?, segment)
       WHERE LOWER(id) = ?
     `);
     const updateMemoryName = db.prepare(`
@@ -658,7 +674,12 @@ export function importMultiTables(
     db.exec("BEGIN TRANSACTION;");
     try {
       for (const [normId, dim] of plan.dimensionMap.entries()) {
-        const res = updateUsageNameOwner.run(dim.name ?? null, dim.owner ?? null, normId);
+        const res = updateUsageNameOwner.run(
+          dim.name ?? null,
+          dim.owner ?? null,
+          dim.segment ?? null,
+          normId
+        );
         updatedRows += Number(res.changes);
         if (dim.name) {
           updateMemoryName.run(dim.name, normId);
@@ -685,14 +706,15 @@ export function importMultiTables(
 
   const upsertStmt = db.prepare(`
     INSERT INTO usage_metrics_weekly (
-      id, name, owner, period,
+      id, name, owner, segment, period,
       usage, outcome,
       submitted, failed, succeeded, adopted
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id, period) DO UPDATE SET
       name = excluded.name,
       owner = excluded.owner,
+      segment = excluded.segment,
       usage = excluded.usage,
       outcome = excluded.outcome,
       submitted = excluded.submitted,
@@ -711,6 +733,7 @@ export function importMultiTables(
         r.id,
         r.name,
         r.owner,
+        r.segment,
         r.period,
         r.usage,
         r.outcome,

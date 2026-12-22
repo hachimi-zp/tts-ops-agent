@@ -17,9 +17,12 @@ import {
   updateDomainProfile,
 } from "../rules/domainProfileService.js";
 import {
+  deleteSegmentPolicy,
   getRuleThresholds,
+  listSegmentPolicies,
   resetRuleThresholds,
   updateRuleThresholds,
+  upsertSegmentPolicy,
 } from "../rules/ruleConfigService.js";
 import { buildSampleCsvTemplate, importUsageCsv } from "../db/csvImporter.js";
 import {
@@ -34,6 +37,7 @@ import {
   saveImportTemplate,
   type ImportTableTemplateConfig,
 } from "../db/importTemplateService.js";
+import { parseXlsxBuffer } from "../db/xlsxReader.js";
 import { seedDatabase } from "../db/seed.js";
 import {
   handleFeishuCardCallback,
@@ -222,13 +226,15 @@ function buildDashboardSnapshot(router: OpsRouter) {
     .all() as unknown as MemoryRuleRow[];
 
   const ruleThresholds = getRuleThresholds();
+  const segmentPolicies = listSegmentPolicies();
   const domainProfile = getDomainProfile();
   const { periodLabel, evaluations } = evaluateEntities(
     usageRows,
     activeMemoryRows,
     undefined,
     ruleThresholds,
-    domainProfile
+    domainProfile,
+    segmentPolicies
   );
 
   const totalUsage = evaluations.reduce((s, e) => s + e.latest_usage, 0);
@@ -278,6 +284,7 @@ function buildDashboardSnapshot(router: OpsRouter) {
     domainProfile,
     domainPresets: listDomainPresets(),
     ruleThresholds,
+    segmentPolicies,
     kpi: {
       totalEntities: evaluations.length,
       totalUsage,
@@ -434,7 +441,52 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       }
 
       if (method === "GET" && pathname === "/api/rules") {
-        sendJson(res, 200, { ok: true, ruleThresholds: getRuleThresholds() });
+        sendJson(res, 200, {
+          ok: true,
+          ruleThresholds: getRuleThresholds(),
+          segmentPolicies: listSegmentPolicies(),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/rules/segments") {
+        sendJson(res, 200, { ok: true, segmentPolicies: listSegmentPolicies() });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/rules/segments") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as { segment?: string; thresholds?: Partial<RuleThresholds> })
+          : {};
+        const saved = upsertSegmentPolicy(body.segment || "", body.thresholds || {});
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          policy: saved,
+          segmentPolicies: listSegmentPolicies(),
+          ack,
+          message: `已保存分层「${saved.segment}」的专属阈值策略，并触发重新巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      const segDeleteMatch = pathname.match(/^\/api\/rules\/segments\/(.+)$/);
+      if (method === "DELETE" && segDeleteMatch) {
+        const segName = decodeURIComponent(segDeleteMatch[1]);
+        const ok = deleteSegmentPolicy(segName);
+        if (!ok) {
+          sendJson(res, 404, { ok: false, error: `未找到分层策略「${segName}」` });
+          return;
+        }
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          deletedSegment: segName,
+          segmentPolicies: listSegmentPolicies(),
+          ack,
+          message: `已删除分层「${segName}」专属策略，恢复继承全局阈值`,
+        });
         return;
       }
 
@@ -494,6 +546,38 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ack,
           message: `成功导入 ${result.importedRows} 行记录（${result.uniqueEntities} 个主体，周期：${result.periods.join("、")}），已自动派发巡检工单 ${ack.taskId}`,
         });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/import-xlsx/sheets") {
+        const raw = await readRequestBody(req, 15 * 1024 * 1024);
+        const body = raw
+          ? (JSON.parse(raw) as { fileName?: string; base64Data?: string })
+          : {};
+        const base64Data = String(body.base64Data || "").trim();
+        if (!base64Data) {
+          sendJson(res, 400, { ok: false, error: "缺少 base64Data 文件内容" });
+          return;
+        }
+        const fileName = String(body.fileName || "workbook.xlsx").trim();
+        const buf = Buffer.from(base64Data, "base64");
+        const sheets = parseXlsxBuffer(buf).map((s) => {
+          let inspected = null;
+          if (s.csvText.trim()) {
+            try {
+              inspected = inspectCsvTableSchema(s.csvText, `${fileName}#${s.name}`);
+            } catch {
+              inspected = null;
+            }
+          }
+          return {
+            name: s.name,
+            rowCount: Math.max(0, s.rows.length - 1),
+            csvText: s.csvText,
+            inspected,
+          };
+        });
+        sendJson(res, 200, { ok: true, fileName, sheets });
         return;
       }
 
@@ -594,13 +678,24 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
 
       if (method === "POST" && pathname === "/api/chat") {
         const raw = await readRequestBody(req);
-        const body = raw ? (JSON.parse(raw) as { message?: string }) : {};
+        const body = raw
+          ? (JSON.parse(raw) as {
+              message?: string;
+              sessionId?: string;
+              confirmPending?: boolean;
+              cancelPending?: boolean;
+            })
+          : {};
         const message = (body.message || "").trim();
-        if (!message) {
+        if (!message && !body.confirmPending && !body.cancelPending) {
           sendJson(res, 400, { ok: false, error: "消息内容不能为空" });
           return;
         }
-        const reply = await router.handleUserMessage(message);
+        const reply = await router.handleUserMessage(message, {
+          sessionId: body.sessionId,
+          confirmPending: body.confirmPending,
+          cancelPending: body.cancelPending,
+        });
         sendJson(res, 200, { ok: true, ...reply });
         return;
       }

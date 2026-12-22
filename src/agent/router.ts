@@ -4,18 +4,26 @@ import { getDb } from "../db/index.js";
 import {
   answerOpsQuestionWithLlm,
   extractRouterIntentWithLlm,
+  hasValidApiKey,
+  runUnifiedAgentTurnWithLlm,
   type ExtractedMemoryIntent,
 } from "../llm/client.js";
 import type { ToolCallTrace } from "./tools.js";
 import { evaluateEntities } from "../rules/healthClassifier.js";
 import { getDomainProfile } from "../rules/domainProfileService.js";
-import { getRuleThresholds } from "../rules/ruleConfigService.js";
+import { getRuleThresholds, listSegmentPolicies } from "../rules/ruleConfigService.js";
 import {
   MemoryService,
   addWeeksToLabel,
   type KnownEntity,
   type MemoryRuleWithStatus,
 } from "./memoryService.js";
+import {
+  ChatSessionService,
+  extractMentionedEntitiesFromReply,
+  resolveContextualEntityRefs,
+  type PendingAgentAction,
+} from "./sessionService.js";
 import type {
   DomainProfile,
   EntityEvaluation,
@@ -34,7 +42,7 @@ export interface DispatchAck {
 }
 
 export interface RouterReply {
-  intent: ExtractedMemoryIntent["intent"];
+  intent: ExtractedMemoryIntent["intent"] | "confirm_action" | "cancel_action" | "propose_action";
   reply: string;
   taskAck?: DispatchAck;
   savedRule?: MemoryRuleRow;
@@ -42,6 +50,14 @@ export interface RouterReply {
   deletedId?: number;
   purgedCount?: number;
   toolTrace?: ToolCallTrace[];
+  pendingAction?: PendingAgentAction;
+  sessionId?: string;
+}
+
+export interface HandleMessageOptions {
+  sessionId?: string;
+  confirmPending?: boolean;
+  cancelPending?: boolean;
 }
 
 function escapeRegExp(input: string): string {
@@ -92,6 +108,7 @@ const CN_NUM_MAP: Record<string, number> = {
  */
 export class OpsRouter extends EventEmitter {
   public readonly memory = new MemoryService();
+  public readonly sessions = new ChatSessionService();
 
   /**
    * 创建周期巡检工单并异步派发给 Worker
@@ -133,39 +150,132 @@ export class OpsRouter extends EventEmitter {
   }
 
   /**
-   * 统一自然语言对话入口：支持宽限/干预记忆录入、记忆查询/删除、触发巡检与 Tool Calling 数据问答
+   * 统一自然语言对话入口：
+   * - 支持多轮会话持久化与中文指代消歧（如“第一个”“前两个”“刚才那个”）；
+   * - 在线模式下优先走统一读写 Tool Calling + 写前确认流（Human-in-the-loop）；
+   * - 离线/无 API_KEY 时无缝走确定性本地解析与统计引擎。
    */
-  public async handleUserMessage(userMessage: string): Promise<RouterReply> {
+  public async handleUserMessage(
+    userMessage: string,
+    options?: HandleMessageOptions
+  ): Promise<RouterReply> {
+    const sessionId = options?.sessionId?.trim() || "default";
+    const session = this.sessions.load(sessionId);
     const text = userMessage.trim();
     const knownEntities = this.memory.listKnownEntities();
     const currentPeriod = this.memory.getLatestPeriod();
     const domain = getDomainProfile();
 
-    const fastCommand = this.parseFastCommand(text);
-    let parsed: ExtractedMemoryIntent | null = fastCommand;
+    const recordAndReturn = (
+      replyObj: RouterReply,
+      nextPending: PendingAgentAction | null = null
+    ): RouterReply => {
+      const nowIso = new Date().toISOString();
+      if (text) {
+        session.messages.push({ role: "user", content: text, timestamp: nowIso });
+      }
+      session.messages.push({ role: "assistant", content: replyObj.reply, timestamp: nowIso });
+      const mentioned = extractMentionedEntitiesFromReply(replyObj.reply, knownEntities);
+      if (mentioned.length > 0) {
+        session.mentionedEntities = mentioned;
+      }
+      session.pendingAction = nextPending;
+      this.sessions.save(session);
+      return { ...replyObj, sessionId };
+    };
 
+    // 0. 处理待确认写操作（确认 / 取消）
+    if (session.pendingAction) {
+      const wantsConfirm =
+        options?.confirmPending === true || /^(确认|确认执行|确定|好的|是的|yes|ok|confirm)$/i.test(text);
+      const wantsCancel =
+        options?.cancelPending === true || /^(取消|算了|不要|no|cancel)$/i.test(text);
+
+      if (wantsCancel) {
+        return recordAndReturn({
+          intent: "cancel_action",
+          reply: "❎ 已取消待执行的写操作，不会修改业务记忆或触发巡检。",
+        });
+      }
+
+      if (wantsConfirm) {
+        const executed = this.executePendingAction(session.pendingAction, knownEntities, domain);
+        return recordAndReturn(executed);
+      }
+    }
+
+    const fastCommand = this.parseFastCommand(text);
+
+    // 1. 若在线配置了有效 API_KEY 且不是快捷命令，优先使用统一多轮读写 Tool Calling Agent
+    if (!fastCommand && hasValidApiKey()) {
+      const db = getDb();
+      const usageRows = db
+        .prepare("SELECT * FROM usage_metrics_weekly ORDER BY id ASC, period ASC")
+        .all() as unknown as UsageRow[];
+      const memoryRules = db
+        .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
+        .all() as unknown as MemoryRuleRow[];
+      const thresholds = getRuleThresholds();
+      const segmentPolicies = listSegmentPolicies();
+      const { periodLabel, evaluations } = evaluateEntities(
+        usageRows,
+        memoryRules,
+        undefined,
+        thresholds,
+        domain,
+        segmentPolicies
+      );
+
+      const unifiedRes = await runUnifiedAgentTurnWithLlm(text, periodLabel, evaluations, {
+        thresholds,
+        memoryRules,
+        domain,
+        sessionHistory: session.messages,
+      });
+
+      if (unifiedRes) {
+        return recordAndReturn(
+          {
+            intent: unifiedRes.pendingAction ? "propose_action" : "query_analytics",
+            reply: unifiedRes.answer,
+            toolTrace: unifiedRes.toolTrace,
+            pendingAction: unifiedRes.pendingAction,
+          },
+          unifiedRes.pendingAction ?? null
+        );
+      }
+    }
+
+    // 2. 离线/降级模式：结合上一轮指代上下文解析意图与实体
+    let parsed: ExtractedMemoryIntent | null = fastCommand;
     if (!parsed) {
       parsed =
         (await extractRouterIntentWithLlm(text, knownEntities, currentPeriod, domain)) ||
-        this.parseNaturalLanguageFallback(text, knownEntities, currentPeriod);
+        this.parseNaturalLanguageFallback(text, knownEntities, currentPeriod, session.mentionedEntities);
     }
 
     switch (parsed.intent) {
       case "add_memory": {
-        const matched = this.resolveEntity(
+        let matched = this.resolveEntity(
           parsed.target_id,
           parsed.target_name,
           knownEntities
         );
         if (!matched) {
+          const ctxRefs = resolveContextualEntityRefs(text, session.mentionedEntities);
+          if (ctxRefs.length > 0) {
+            matched = knownEntities.find((e) => e.id === ctxRefs[0].id);
+          }
+        }
+        if (!matched) {
           const sample = knownEntities[0];
           const sampleHint = sample
             ? `（如「${sample.name}」或 ${domain.idLabel} \`${sample.id}\`）`
             : "";
-          return {
+          return recordAndReturn({
             intent: "unknown",
             reply: `⚠️ 我理解你想记录一条${domain.entityLabel}跨周期规则，但没能匹配到具体名称或 ${domain.idLabel}。请带上准确的${domain.entityLabel}名称或 ${domain.idLabel}${sampleHint}再试一次。`,
-          };
+          });
         }
 
         const validUntil =
@@ -184,7 +294,7 @@ export class OpsRouter extends EventEmitter {
         });
 
         const isIntervention = ruleType === "intervention_watch";
-        return {
+        return recordAndReturn({
           intent: "add_memory",
           savedRule: saved,
           reply: [
@@ -199,17 +309,17 @@ export class OpsRouter extends EventEmitter {
               ? `   • 生效效果：有效期内若仍命中高失败/低${domain.adoptionRateLabel}预警，将归入【干预复测观察】并持续对比周环比恢复变化。`
               : `   • 生效效果：有效期内若触发【建议关停】，将自动移入【宽限期观察】板块，暂缓关停。`,
           ].join("\n"),
-        };
+        });
       }
 
       case "list_memory": {
         const rules = this.memory.listRules({ referencePeriod: currentPeriod });
         if (rules.length === 0) {
-          return {
+          return recordAndReturn({
             intent: "list_memory",
             rules,
             reply: "📭 当前 `memory_rules` 中暂无生效的跨周期业务记忆。",
-          };
+          });
         }
 
         const summaryLines = [
@@ -220,73 +330,117 @@ export class OpsRouter extends EventEmitter {
           ),
         ];
 
-        return {
+        return recordAndReturn({
           intent: "list_memory",
           rules,
           reply: summaryLines.join("\n"),
-        };
+        });
       }
 
       case "delete_memory": {
         if (!parsed.delete_id) {
-          return {
+          return recordAndReturn({
             intent: "unknown",
             reply: "⚠️ 请提供要删除的记忆规则 ID，例如：`memory delete 2`。",
-          };
+          });
         }
         const ok = this.memory.deleteRule(parsed.delete_id);
-        return {
+        return recordAndReturn({
           intent: "delete_memory",
           deletedId: parsed.delete_id,
           reply: ok
             ? `🗑️ 已删除记忆规则 #${parsed.delete_id}，下一次巡检将恢复按标准规则判定。`
             : `⚠️ 未找到 ID 为 #${parsed.delete_id} 的记忆规则，可使用 \`memory list\` 核对。`,
-        };
+        });
       }
 
       case "purge_expired_memory": {
         const count = this.memory.purgeExpiredRules(currentPeriod);
-        return {
+        return recordAndReturn({
           intent: "purge_expired_memory",
           purgedCount: count,
           reply:
             count > 0
               ? `🧹 已清理 ${count} 条已过期的跨周期记忆规则。`
               : `✨ 当前没有已过期的记忆规则需要清理（对照周期：${currentPeriod}）。`,
-        };
+        });
       }
 
       case "trigger_inspection": {
         const ack = this.dispatchWeeklyInspection("chat");
-        return {
+        return recordAndReturn({
           intent: "trigger_inspection",
           taskAck: ack,
           reply: `📨 ${ack.message}`,
-        };
+        });
       }
 
       case "query_analytics": {
-        const qa = await this.answerAnalyticsQuestion(text);
-        return {
+        const qa = await this.answerAnalyticsQuestion(text, session.mentionedEntities);
+        return recordAndReturn({
           intent: "query_analytics",
           reply: qa.reply,
           toolTrace: qa.toolTrace,
-        };
+        });
       }
 
       default:
-        return {
+        return recordAndReturn({
           intent: "unknown",
           reply: [
             `🤖 我是「${domain.appTitle}」助手，你可以这样对我说：`,
             `  1. 漏斗与 Badcase 排查：「哪些${domain.entityLabel}${domain.adoptionRateLabel}低或失败率高？」/「查一下某${domain.entityLabel}的漏斗数据」`,
-            `  2. 资源与${domain.ownerLabel}统计：「本期哪个${domain.ownerLabel}名下空耗最严重？」/「哪些${domain.entityLabel}建议关停？」/「有哪些潜力${domain.entityLabel}？」`,
-            `  3. 录入宽限/干预复测记忆：「给某${domain.entityLabel}(或ID)2周宽限期」或「已对某${domain.entityLabel}排查Badcase并发送教程，观察2周」`,
-            "  4. 查看/管理记忆：`memory list`、`memory delete <ID>`、`memory clean`",
-            "  5. 立即触发巡检：`inspect` 或「帮我跑一次本期巡检」",
+            `  2. 多轮指代追问：问完异常清单后直接说「查一下第一个的详情」或「给第一个加2周干预观察」`,
+            `  3. 资源与${domain.ownerLabel}统计：「本期哪个${domain.ownerLabel}名下空耗最严重？」/「哪些${domain.entityLabel}建议关停？」`,
+            `  4. 录入宽限/干预复测记忆：「给某${domain.entityLabel}(或ID)2周宽限期」`,
+            "  5. 查看/管理记忆：`memory list`、`memory delete <ID>`、`memory clean`",
+            "  6. 立即触发巡检：`inspect` 或「帮我跑一次本期巡检」",
           ].join("\n"),
-        };
+        });
     }
+  }
+
+  private executePendingAction(
+    action: PendingAgentAction,
+    knownEntities: KnownEntity[],
+    domain: DomainProfile
+  ): RouterReply {
+    if (action.actionType === "add_memory") {
+      const saved = this.memory.addRule({
+        target_id: action.target_id,
+        target_name: action.target_name,
+        rule_type: action.rule_type,
+        reason: action.reason,
+        valid_until: action.valid_until,
+        created_by: "ops_agent_confirmed",
+      });
+      const matched = knownEntities.find((e) => e.id === saved.target_id);
+      return {
+        intent: "confirm_action",
+        savedRule: saved,
+        reply: `✅ 已确认并执行：为「${saved.target_name} (${saved.target_id}${
+          matched ? ` | ${domain.ownerLabel}: ${matched.owner}` : ""
+        })」写入记忆 #${saved.id}（${saved.rule_type}，截止 ${saved.valid_until}）。`,
+      };
+    }
+
+    if (action.actionType === "delete_memory") {
+      const ok = this.memory.deleteRule(action.delete_id);
+      return {
+        intent: "confirm_action",
+        deletedId: action.delete_id,
+        reply: ok
+          ? `✅ 已确认并删除记忆规则 #${action.delete_id}。`
+          : `⚠️ 未找到记忆规则 #${action.delete_id}。`,
+      };
+    }
+
+    const ack = this.dispatchWeeklyInspection("chat", action.target_period);
+    return {
+      intent: "confirm_action",
+      taskAck: ack,
+      reply: `✅ 已确认并派发巡检工单：${ack.message}`,
+    };
   }
 
   private parseFastCommand(text: string): ExtractedMemoryIntent | null {
@@ -313,7 +467,8 @@ export class OpsRouter extends EventEmitter {
   private parseNaturalLanguageFallback(
     text: string,
     knownEntities: KnownEntity[],
-    currentPeriod: string
+    currentPeriod: string,
+    mentionedEntities: Array<{ id: string; name: string }> = []
   ): ExtractedMemoryIntent {
     // 1. 删除记忆
     const delMatch = text.match(/(?:删除|移除|取消).*?(?:记忆|规则|豁免).*?#?(\d+)/);
@@ -334,7 +489,7 @@ export class OpsRouter extends EventEmitter {
     // 4. 录入宽限期 / 豁免规则 或 干预复测观察规则
     if (
       /(宽限|豁免|暂缓|别关停|不要关停|先别关|放过|延后|干预观察|复测观察)/.test(text) ||
-      /(已.{0,16}(?:排查|回访|补偿|发送|修复|处理|跟进)|(?:排查|回访|补偿|教程|修复).{0,16}(?:观察|复测))/.test(
+      /(已.{0,16}(?:排查|回访|补偿|发送|修复|处理|跟进)|(?:排查|回访|补偿|教程|修复|干预).{0,16}(?:观察|复测))/.test(
         text
       )
     ) {
@@ -342,10 +497,17 @@ export class OpsRouter extends EventEmitter {
         /(排查|回访|补偿|教程|修复|干预|复测|badcase|下载率|采纳率|确认率|失败率)/i.test(text) &&
         !/(别关停|不要关停|宽限)/.test(text);
 
-      // 动态匹配任意格式 ID（数字/字母/连字符/下划线）或实体名
-      const matchedEntity =
+      // 动态匹配任意格式 ID、实体名，或上一轮多轮指代（“第一个”“刚才那个”）
+      let matchedEntity =
         findEntityByAnyIdInText(text, knownEntities) ||
         findEntityByNameInText(text, knownEntities);
+
+      if (!matchedEntity && mentionedEntities.length > 0) {
+        const refs = resolveContextualEntityRefs(text, mentionedEntities);
+        if (refs.length > 0) {
+          matchedEntity = knownEntities.find((e) => e.id === refs[0].id);
+        }
+      }
 
       let validUntil: string | undefined;
       let graceWeeks = 2;
@@ -404,7 +566,8 @@ export class OpsRouter extends EventEmitter {
    * 本地/大模型数据问答引擎（在线优先走 Tool Calling 按需查库，离线自动降级本地统计引擎）
    */
   private async answerAnalyticsQuestion(
-    question: string
+    question: string,
+    mentionedEntities: Array<{ id: string; name: string }> = []
   ): Promise<{ reply: string; toolTrace?: ToolCallTrace[] }> {
     const db = getDb();
     const usageRows = db
@@ -415,13 +578,15 @@ export class OpsRouter extends EventEmitter {
       .all() as unknown as MemoryRuleRow[];
 
     const thresholds = getRuleThresholds();
+    const segmentPolicies = listSegmentPolicies();
     const domain = getDomainProfile();
     const { periodLabel, evaluations } = evaluateEntities(
       usageRows,
       memoryRules,
       undefined,
       thresholds,
-      domain
+      domain,
+      segmentPolicies
     );
 
     const llmResult = await answerOpsQuestionWithLlm(question, periodLabel, evaluations, {
@@ -434,7 +599,14 @@ export class OpsRouter extends EventEmitter {
     }
 
     return {
-      reply: this.answerAnalyticsOffline(question, periodLabel, evaluations, thresholds, domain),
+      reply: this.answerAnalyticsOffline(
+        question,
+        periodLabel,
+        evaluations,
+        thresholds,
+        domain,
+        mentionedEntities
+      ),
     };
   }
 
@@ -443,22 +615,30 @@ export class OpsRouter extends EventEmitter {
     periodLabel: string,
     evaluations: EntityEvaluation[],
     thresholds: RuleThresholds,
-    domain: DomainProfile
+    domain: DomainProfile,
+    mentionedEntities: Array<{ id: string; name: string }> = []
   ): string {
     const fmt = (n: number) => n.toLocaleString("zh-CN");
 
-    // 1. 查询特定主体详情（支持任意格式 ID 与名称）
+    // 1. 查询特定主体详情（支持任意格式 ID、名称与多轮指代“第一个/刚才那个”）
     const knownForMatch: KnownEntity[] = evaluations.map((e) => ({
       id: e.id,
       name: e.name,
       owner: e.owner,
     }));
     const idMatch = findEntityByAnyIdInText(question, knownForMatch);
-    const specificEntity =
+    let specificEntity =
       (idMatch && evaluations.find((e) => e.id === idMatch.id)) ||
       [...evaluations]
         .sort((a, b) => b.name.length - a.name.length)
         .find((e) => question.includes(e.name));
+
+    if (!specificEntity && mentionedEntities.length > 0) {
+      const ctxRefs = resolveContextualEntityRefs(question, mentionedEntities);
+      if (ctxRefs.length > 0) {
+        specificEntity = evaluations.find((e) => e.id === ctxRefs[0].id);
+      }
+    }
 
     if (specificEntity) {
       const historyText = specificEntity.history

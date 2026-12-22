@@ -15,6 +15,7 @@ export type CanonicalField =
   | "id"
   | "name"
   | "owner"
+  | "segment"
   | "period"
   | "usage"
   | "outcome"
@@ -39,6 +40,9 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "租户id",
     "主体id",
     "客户ak",
+    "客户编号",
+    "租户编号",
+    "编号",
   ],
   name: [
     "name",
@@ -67,7 +71,21 @@ export const HEADER_ALIASES: Record<CanonicalField, string[]> = {
     "对接人",
     "销售",
   ],
-  period: ["period", "week_label", "week", "date", "周次", "周期", "日期"],
+  segment: [
+    "segment",
+    "tier",
+    "customer_tier",
+    "account_tier",
+    "level",
+    "tag",
+    "客户分层",
+    "客群分层",
+    "分层",
+    "客群",
+    "等级",
+    "客户等级",
+  ],
+  period: ["period", "week_label", "week", "date", "周次", "周期", "日期", "统计周期", "统计日期"],
   usage: [
     "usage",
     "usage_amount",
@@ -263,6 +281,7 @@ export function importUsageCsv(
       id: string;
       name: string;
       owner: string;
+      segment: string;
       period: string;
       usage: number;
       outcome: number;
@@ -296,6 +315,8 @@ export function importUsageCsv(
 
     const owner =
       colIdx.owner >= 0 && cols[colIdx.owner] ? cols[colIdx.owner].trim() : "未分配";
+    const segment =
+      colIdx.segment >= 0 && cols[colIdx.segment] ? cols[colIdx.segment].trim() : "Standard";
     const usage = colIdx.usage >= 0 ? parseNonNegInt(cols[colIdx.usage]) : 0;
     const outcome = colIdx.outcome >= 0 ? parseNonNegInt(cols[colIdx.outcome]) : 0;
 
@@ -343,6 +364,7 @@ export function importUsageCsv(
         id: entityId,
         name: entityName,
         owner,
+        segment,
         period,
         usage,
         outcome,
@@ -355,6 +377,7 @@ export function importUsageCsv(
       // 同主体同周期多条日明细自动 SUM 汇总
       existing.name = entityName || existing.name;
       existing.owner = owner !== "未分配" ? owner : existing.owner;
+      existing.segment = segment !== "Standard" ? segment : existing.segment;
       existing.usage += usage;
       existing.outcome += outcome;
       existing.submitted += submitted;
@@ -377,14 +400,15 @@ export function importUsageCsv(
   const db = getDb();
   const upsertStmt = db.prepare(`
     INSERT INTO usage_metrics_weekly (
-      id, name, owner, period,
+      id, name, owner, segment, period,
       usage, outcome,
       submitted, failed, succeeded, adopted
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id, period) DO UPDATE SET
       name = excluded.name,
       owner = excluded.owner,
+      segment = excluded.segment,
       usage = excluded.usage,
       outcome = excluded.outcome,
       submitted = excluded.submitted,
@@ -403,6 +427,7 @@ export function importUsageCsv(
         r.id,
         r.name,
         r.owner,
+        r.segment,
         r.period,
         r.usage,
         r.outcome,

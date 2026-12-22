@@ -5,6 +5,7 @@ import path from "node:path";
 import { getDb } from "./db/index.js";
 import { importUsageCsv } from "./db/csvImporter.js";
 import { readCsvFileSmart } from "./db/textDecoder.js";
+import { readXlsxFile } from "./db/xlsxReader.js";
 import {
   importMultiTables,
   type MultiTableJoinStrategy,
@@ -15,6 +16,7 @@ import { OpsWorker } from "./agent/worker.js";
 import { TaskWatchdog } from "./agent/watchdog.js";
 import { startWeeklyScheduler } from "./scheduler/cron.js";
 import { startWebConsole } from "./web/server.js";
+import { startMcpStdioServer } from "./mcp/server.js";
 import type { InspectionResult } from "./types.js";
 
 async function runManualInspection(targetPeriod?: string): Promise<void> {
@@ -204,15 +206,33 @@ function runWatchdogSelfTest(): void {
   console.log("🧪 [Watchdog 自检] 超时捕获结果：", { flagged, updated });
 }
 
+function loadTableSpecAsCsv(filePath: string, sheetName?: string): { text: string; label: string } {
+  if (/\.xlsx$/i.test(filePath)) {
+    const sheets = readXlsxFile(filePath);
+    const chosen = sheetName
+      ? sheets.find((s) => s.name === sheetName)
+      : sheets[0];
+    if (!chosen) {
+      throw new Error(
+        `在 ${filePath} 中未找到 Sheet「${sheetName}」，可选 Sheet：${sheets.map((s) => s.name).join(", ")}`
+      );
+    }
+    return { text: chosen.csvText, label: `${path.basename(filePath)}#${chosen.name}` };
+  }
+  const decoded = readCsvFileSmart(filePath);
+  return { text: decoded.text, label: `${path.basename(filePath)} (${decoded.encoding})` };
+}
+
 function runCsvImportCommand(csvFilePath?: string, modeArg?: string): void {
   if (!csvFilePath) {
-    console.log("⚠️ 用法：npx tsx src/index.ts import <CSV文件路径> [upsert|replace]");
+    console.log("⚠️ 用法：npx tsx src/index.ts import <CSV或XLSX路径[#Sheet名]> [upsert|replace]");
     return;
   }
-  const decoded = readCsvFileSmart(csvFilePath);
+  const [rawFile, sheetName] = csvFilePath.split("#");
+  const loaded = loadTableSpecAsCsv(rawFile, sheetName);
   const mode = modeArg === "replace" ? "replace" : "upsert";
-  const summary = importUsageCsv(decoded.text, mode);
-  console.log(`📥 CSV 导入完成（模式: ${summary.mode}，自动识别编码: ${decoded.encoding}）：`);
+  const summary = importUsageCsv(loaded.text, mode);
+  console.log(`📥 数据导入完成（来源: ${loaded.label}，模式: ${summary.mode}）：`);
   console.log(`   导入行数 : ${summary.importedRows}`);
   console.log(`   覆盖周期 : ${summary.periods.join(", ") || "-"}`);
   console.log(`   覆盖主体 : ${summary.uniqueEntities} 个`);
@@ -265,15 +285,30 @@ function runMultiCsvImportCommand(rawArgs: string[]): void {
     return;
   }
 
-  const tables: MultiTableSourceInput[] = tableSpecs.map((spec) => {
-    const { filePath, joinKeyColumn } = parseTableSpecArg(spec);
-    const decoded = readCsvFileSmart(filePath);
-    return {
-      tableName: path.basename(filePath),
-      csvText: decoded.text,
-      joinKeyColumn,
-    };
-  });
+  const tables: MultiTableSourceInput[] = [];
+  for (const spec of tableSpecs) {
+    const { filePath: rawSpecPath, joinKeyColumn } = parseTableSpecArg(spec);
+    const [filePath, sheetName] = rawSpecPath.split("#");
+    if (/\.xlsx$/i.test(filePath) && !sheetName) {
+      // 若指定 .xlsx 且未限定 #Sheet，则自动拆分所有非空 Sheet 作为独立表参与关联
+      const sheets = readXlsxFile(filePath);
+      for (const s of sheets) {
+        if (!s.csvText.trim()) continue;
+        tables.push({
+          tableName: `${path.basename(filePath)}#${s.name}`,
+          csvText: s.csvText,
+          joinKeyColumn,
+        });
+      }
+    } else {
+      const loaded = loadTableSpecAsCsv(filePath, sheetName);
+      tables.push({
+        tableName: loaded.label,
+        csvText: loaded.text,
+        joinKeyColumn,
+      });
+    }
+  }
 
   const summary = importMultiTables({ tables, joinStrategy, mode });
   console.log(`📥 多表关联导入完成（模式: ${summary.mode}，连接策略: ${summary.joinStrategy}）：`);
@@ -330,13 +365,17 @@ async function main(): Promise<void> {
     case "watchdog-test":
       runWatchdogSelfTest();
       break;
+    case "mcp":
+      startMcpStdioServer();
+      break;
     default:
       console.log("可用命令：");
-      console.log("  npm run web                  # 启动本地 Web 交互控制台（支持多场景切换、阈值配置与 CSV 导入）");
+      console.log("  npm run web                  # 启动本地 Web 交互控制台（支持多场景切换、阈值配置与 CSV/XLSX 导入）");
       console.log("  npm run inspect              # 手动立即触发一次周期巡检并输出报告与沟通话术");
-      console.log("  npx tsx src/index.ts import <csv> [upsert|replace]  # 本地导入单张脱敏 CSV 数据");
-      console.log("  npx tsx src/index.ts import-multi <表1.csv[:主键]> <表2.csv[:主键]> ... [upsert|replace]  # 多表按主键关联导入");
-      console.log("  npm run chat                 # 进入自然语言对话模式（查漏斗/录宽限或干预记忆/触发巡检）");
+      console.log("  npm run mcp                  # 以标准 MCP Server（stdio JSON-RPC 2.0）模式启动供 Cursor/Claude/Antigravity 接入");
+      console.log("  npx tsx src/index.ts import <csv或xlsx> [upsert|replace]  # 本地导入单张脱敏 CSV/XLSX 数据");
+      console.log("  npx tsx src/index.ts import-multi <表1[:主键]> <表2[:主键]> ... [upsert|replace]  # 多表/多Sheet按主键关联导入");
+      console.log("  npm run chat                 # 进入自然语言对话模式（查漏斗/多轮指代/录记忆/触发巡检）");
       console.log("  npm run memory:list          # 查看当前所有生效的跨周期业务记忆");
       console.log("  npm run test:all             # 运行 TypeScript 检查与全部自动化测试套件");
       console.log("  npm run daemon               # 启动后台守护服务（含每周一 09:00 定时巡检 + 看门狗）");

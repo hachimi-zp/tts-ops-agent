@@ -294,6 +294,7 @@ export function seedDatabase(silent = false): {
   db.exec("DELETE FROM usage_metrics_weekly;");
   db.exec("DELETE FROM memory_rules;");
   db.exec("DELETE FROM tasks;");
+  db.exec("DELETE FROM chat_sessions;");
   db.exec("DELETE FROM sqlite_sequence WHERE name IN ('usage_metrics_weekly', 'memory_rules');");
 
   const insertUsage = db.prepare(`

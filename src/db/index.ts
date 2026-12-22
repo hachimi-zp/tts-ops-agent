@@ -160,6 +160,7 @@ export function initSchema(db: DatabaseSync): void {
       id TEXT NOT NULL,
       name TEXT NOT NULL,
       owner TEXT NOT NULL,
+      segment TEXT NOT NULL DEFAULT 'Standard',
       period TEXT NOT NULL,
       usage INTEGER NOT NULL,
       outcome INTEGER NOT NULL,
@@ -220,10 +221,29 @@ export function initSchema(db: DatabaseSync): void {
       tables_config_json TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS segment_rule_settings (
+      segment TEXT PRIMARY KEY,
+      config_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+      session_id TEXT PRIMARY KEY,
+      history_json TEXT NOT NULL,
+      pending_action_json TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateLegacyUsageTable(db);
   migrateLegacyMemoryTable(db);
+
+  // 平滑迁移：为已有 usage_metrics_weekly 补齐 segment 列
+  const usageCols = getColumnNames(db, "usage_metrics_weekly");
+  if (!usageCols.has("segment")) {
+    db.exec("ALTER TABLE usage_metrics_weekly ADD COLUMN segment TEXT NOT NULL DEFAULT 'Standard';");
+  }
 
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_memory_target_active

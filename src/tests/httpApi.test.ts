@@ -221,8 +221,48 @@ async function runHttpApiTests(): Promise<void> {
     assert.equal(((await feishuChallengeResp.json()) as any).challenge, "http_e2e_ok");
     console.log("   ✅ Step 5 通过！\n");
 
+    // 2.5 v0.8 P1 HTTP 接口验证：.xlsx 多 Sheet 提取 + 分层阈值 CRUD + 多轮会话 sessionId
+    console.log("▶️  [Step 6] 验证 v0.8 接口：/api/import-xlsx/sheets、/api/rules/segments 与 /api/chat...");
+    const { buildMinimalXlsxBuffer } = await import("../db/xlsxReader.js");
+    const sampleXlsx = buildMinimalXlsxBuffer([
+      { name: "客户表", rows: [["id", "name", "owner", "segment"], ["X01", "表格测试企业", "张敏", "KA"]] },
+      { name: "指标表", rows: [["id", "period", "usage", "outcome"], ["X01", "2026-W11", 400000, 120000]] },
+    ]);
+    const xlsxResp = await fetch(`${baseUrl}/api/import-xlsx/sheets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: "demo.xlsx", base64Data: sampleXlsx.toString("base64") }),
+    });
+    assert.equal(xlsxResp.status, 200);
+    const xlsxJson = (await xlsxResp.json()) as any;
+    assert.equal(xlsxJson.ok, true);
+    assert.equal(xlsxJson.sheets.length, 2);
+
+    const putSegResp = await fetch(`${baseUrl}/api/rules/segments`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ segment: "KA", thresholds: { highBurnUsageThreshold: 1200000 } }),
+    });
+    assert.equal(putSegResp.status, 200);
+    const segJson = (await putSegResp.json()) as any;
+    assert.ok(segJson.segmentPolicies.some((p: any) => p.segment === "KA"));
+
+    const delSegResp = await fetch(`${baseUrl}/api/rules/segments/KA`, { method: "DELETE" });
+    assert.equal(delSegResp.status, 200);
+
+    const chatResp = await fetch(`${baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "查一下 E900 的情况", sessionId: "http_sess_1" }),
+    });
+    assert.equal(chatResp.status, 200);
+    const chatJson = (await chatResp.json()) as any;
+    assert.equal(chatJson.sessionId, "http_sess_1");
+    assert.ok(String(chatJson.reply).includes("非标企业A"));
+    console.log("   ✅ Step 6 通过！\n");
+
     console.log("================================================================");
-    console.log("🎉 v0.7 P0 端到端 HTTP 集成测试全部 100% 通过！");
+    console.log("🎉 v0.7–v0.8 端到端 HTTP 集成测试全部 100% 通过！");
     console.log("================================================================");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

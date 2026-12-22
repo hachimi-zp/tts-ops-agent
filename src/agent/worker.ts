@@ -3,7 +3,7 @@ import path from "node:path";
 import { getDb } from "../db/index.js";
 import { evaluateEntities } from "../rules/healthClassifier.js";
 import { getDomainProfile } from "../rules/domainProfileService.js";
-import { getRuleThresholds } from "../rules/ruleConfigService.js";
+import { getRuleThresholds, listSegmentPolicies } from "../rules/ruleConfigService.js";
 import { generateInspectionReports, type GeneratedReports } from "../llm/client.js";
 import type {
   DomainProfile,
@@ -118,15 +118,17 @@ export class OpsWorker {
           .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
           .all() as unknown as MemoryRuleRow[];
 
-        // 2. 执行健康度分级规则引擎（加载持久化阈值 + 行业场景术语 + 跨周期记忆）
+        // 2. 执行健康度分级规则引擎（加载持久化阈值 + 分层策略 + 行业场景术语 + 跨周期记忆）
         const thresholds = getRuleThresholds();
+        const segmentPolicies = listSegmentPolicies();
         const domain = getDomainProfile();
         const { periodLabel, evaluations } = evaluateEntities(
           usageRows,
           memoryRules,
           targetPeriod,
           thresholds,
-          domain
+          domain,
+          segmentPolicies
         );
 
         // 3. 调用大模型（或离线演示引擎）生成周期报告与按负责人分组的话术

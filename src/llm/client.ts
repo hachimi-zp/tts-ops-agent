@@ -2,10 +2,13 @@ import OpenAI from "openai";
 import { config } from "../config.js";
 import {
   buildLeanInspectionPromptPayload,
+  buildWriteProposalFromTool,
   executeOpsTool,
   OPS_AGENT_TOOLS,
+  OPS_UNIFIED_TOOLS,
   type ToolCallTrace,
 } from "../agent/tools.js";
+import type { ChatTurnMessage, PendingAgentAction } from "../agent/sessionService.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
 import { DEFAULT_RULE_THRESHOLDS } from "../rules/ruleConfigService.js";
 import type {
@@ -142,6 +145,147 @@ export type ChatCompletionCreator = (
 export interface ToolAgentAnswerResult {
   answer: string;
   toolTrace: ToolCallTrace[];
+  pendingAction?: PendingAgentAction;
+}
+
+/**
+ * 读写统一多轮 Tool Calling Agent 循环（支持最近 8 轮会话上下文 + 7 大读工具 + 3 大写提案确认工具）
+ */
+export async function runUnifiedAgentTurnWithLlm(
+  question: string,
+  periodLabel: string,
+  evaluations: EntityEvaluation[],
+  options?: {
+    thresholds?: RuleThresholds;
+    memoryRules?: MemoryRuleRow[];
+    domain?: DomainProfile;
+    sessionHistory?: ChatTurnMessage[];
+    maxToolRounds?: number;
+    chatCreator?: ChatCompletionCreator;
+  }
+): Promise<ToolAgentAnswerResult | null> {
+  if (!options?.chatCreator && !hasValidApiKey()) {
+    return null;
+  }
+
+  const thresholds = options?.thresholds ?? DEFAULT_RULE_THRESHOLDS;
+  const memoryRules = options?.memoryRules ?? [];
+  const domain = options?.domain ?? DEFAULT_DOMAIN_PROFILE;
+  const maxRounds = options?.maxToolRounds ?? 4;
+  const toolTrace: ToolCallTrace[] = [];
+  let capturedPendingAction: PendingAgentAction | undefined;
+
+  try {
+    const createCompletion: ChatCompletionCreator =
+      options?.chatCreator ??
+      ((params, reqOpts) => createOpenAiClient(20_000).chat.completions.create(params, reqOpts));
+
+    const historyMsgs: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = (
+      options?.sessionHistory || []
+    )
+      .slice(-12)
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+      {
+        role: "system",
+        content:
+          `你是「${domain.appTitle}」统一运营治理 Agent（当前周期：${periodLabel}，在册${domain.entityLabel}共 ${evaluations.length} 个）。\n` +
+          `业务术语口径：主体=${domain.entityLabel}(${domain.idLabel})，负责人=${domain.ownerLabel}，消耗=${domain.usageLabel}(${domain.usageUnit})，产出=${domain.outcomeLabel}(${domain.outcomeUnit})，漏斗=${domain.submittedLabel}→${domain.failedLabel}/${domain.succeededLabel}→${domain.adoptedLabel}(${domain.adoptionRateLabel})。\n` +
+          "规则：\n" +
+          "1. 回答任何数据或指代追问时，先调用只读工具核实精确 ID 与数字，绝不编造。\n" +
+          "2. 当用户希望新增/删除跨周期记忆或触发巡检时，调用对应的 propose_* 写提案工具，并在回复中清晰列出待确认的操作摘要，提醒用户点击确认或回复「确认」。",
+      },
+      ...historyMsgs,
+      {
+        role: "user",
+        content: question,
+      },
+    ];
+
+    const writeToolNames = new Set([
+      "propose_memory_rule",
+      "propose_delete_memory",
+      "propose_trigger_inspection",
+    ]);
+
+    for (let round = 0; round < maxRounds; round++) {
+      const resp = await createCompletion({
+        model: config.model,
+        temperature: 0.2,
+        tools: OPS_UNIFIED_TOOLS,
+        tool_choice: round === maxRounds - 1 ? "none" : "auto",
+        messages,
+      });
+
+      const assistantMsg = resp.choices[0]?.message;
+      if (!assistantMsg) return null;
+
+      const toolCalls = assistantMsg.tool_calls;
+      if (!toolCalls || toolCalls.length === 0) {
+        const finalText = assistantMsg.content?.trim();
+        return finalText
+          ? { answer: finalText, toolTrace, pendingAction: capturedPendingAction }
+          : null;
+      }
+
+      messages.push({
+        role: "assistant",
+        content: assistantMsg.content ?? null,
+        tool_calls: toolCalls,
+      });
+
+      for (const tc of toolCalls) {
+        if (tc.type !== "function") continue;
+        let parsedArgs: Record<string, unknown> = {};
+        try {
+          parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+
+        toolTrace.push({ name: tc.function.name, args: parsedArgs });
+
+        let toolResult: Record<string, unknown>;
+        if (writeToolNames.has(tc.function.name)) {
+          const proposed = buildWriteProposalFromTool(tc.function.name, parsedArgs, {
+            periodLabel,
+            evaluations,
+            thresholds,
+            memoryRules,
+            domain,
+          });
+          if (proposed.pendingAction) {
+            capturedPendingAction = proposed.pendingAction;
+          }
+          toolResult = proposed.toolResponse;
+        } else {
+          toolResult = executeOpsTool(tc.function.name, parsedArgs, {
+            periodLabel,
+            evaluations,
+            thresholds,
+            memoryRules,
+            domain,
+          });
+        }
+
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolResult),
+        });
+      }
+    }
+
+    return null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`⚠️  [LLM] 统一多轮 Tool Calling 调用失败，已自动降级本地引擎：${msg}`);
+    return null;
+  }
 }
 
 /**
