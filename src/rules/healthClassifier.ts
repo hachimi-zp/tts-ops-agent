@@ -1,5 +1,8 @@
 import type {
   ChurnRiskSignal,
+  CustomAlertHit,
+  CustomAlertRule,
+  CustomRuleCondition,
   DomainProfile,
   EffectiveTier,
   EntityEvaluation,
@@ -10,6 +13,7 @@ import type {
   SegmentRulePolicy,
   UsageRow,
 } from "../types.js";
+import { formatCustomOperatorLabel } from "./customMetricsService.js";
 import { DEFAULT_DOMAIN_PROFILE } from "./domainProfileService.js";
 import {
   DEFAULT_RULE_THRESHOLDS,
@@ -65,6 +69,76 @@ function calcPct(numerator: number, denominator: number): number {
   return Number(((numerator / denominator) * 100).toFixed(1));
 }
 
+function parseCustomMetricsJson(raw: string | undefined): Record<string, number> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v);
+      if (Number.isFinite(n)) out[k] = n;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function calcDeltaPct(curr: number, prev: number | undefined): number | null {
+  if (prev === undefined || prev === 0) return null;
+  return Number((((curr - prev) / Math.abs(prev)) * 100).toFixed(1));
+}
+
+function evaluateCustomCondition(
+  cond: CustomRuleCondition,
+  metrics: Record<string, number>,
+  deltaPcts: Record<string, number | null>
+): { matched: boolean; detail: string } {
+  const key = cond.metricKey;
+  const currVal = metrics[key];
+  const deltaPct = deltaPcts[key];
+  const opLabel = formatCustomOperatorLabel(cond.operator);
+
+  if (cond.operator === "delta_up_pct") {
+    if (deltaPct === undefined || deltaPct === null) return { matched: false, detail: "" };
+    return {
+      matched: deltaPct >= cond.value,
+      detail: `${key} ${opLabel}${cond.value}%（实际 ${deltaPct >= 0 ? "+" : ""}${deltaPct}%）`,
+    };
+  }
+  if (cond.operator === "delta_down_pct") {
+    if (deltaPct === undefined || deltaPct === null) return { matched: false, detail: "" };
+    return {
+      matched: deltaPct <= -cond.value,
+      detail: `${key} ${opLabel}${cond.value}%（实际 ${deltaPct}%）`,
+    };
+  }
+
+  if (currVal === undefined) return { matched: false, detail: "" };
+  let matched = false;
+  switch (cond.operator) {
+    case ">":
+      matched = currVal > cond.value;
+      break;
+    case "<":
+      matched = currVal < cond.value;
+      break;
+    case ">=":
+      matched = currVal >= cond.value;
+      break;
+    case "<=":
+      matched = currVal <= cond.value;
+      break;
+    case "==":
+      matched = Math.abs(currVal - cond.value) < 1e-6;
+      break;
+  }
+  return {
+    matched,
+    detail: `${key}=${currVal}（触发 ${opLabel}${cond.value}）`,
+  };
+}
+
 /**
  * 校验 memory_rules 中的有效期（支持 YYYY-Www 周次格式或 YYYY-MM-DD 日期格式）
  * 当 validUntil 为日期格式且 targetPeriod 为合法 ISO 周次时，基于目标周起始时间判定以保证历史回测幂等。
@@ -107,7 +181,8 @@ export function evaluateEntities(
   specifiedPeriod?: string,
   thresholds: RuleThresholds = DEFAULT_RULE_THRESHOLDS,
   domain: DomainProfile = DEFAULT_DOMAIN_PROFILE,
-  segmentPolicies: SegmentRulePolicy[] = []
+  segmentPolicies: SegmentRulePolicy[] = [],
+  customAlertRules: CustomAlertRule[] = []
 ): { periodLabel: string; evaluations: EntityEvaluation[] } {
   if (rows.length === 0) {
     return { periodLabel: specifiedPeriod || "N/A", evaluations: [] };
@@ -357,6 +432,69 @@ export function evaluateEntities(
       );
     }
 
+    // 解析自定义核心指标 + 周环比变化率 + 自定义预警规则判定
+    const latestCustomMetrics = parseCustomMetricsJson(latest.custom_metrics_json);
+    const prevCustomMetrics = prev ? parseCustomMetricsJson(prev.custom_metrics_json) : {};
+    const customMetricDeltaPct: Record<string, number | null> = {};
+    for (const [k, v] of Object.entries(latestCustomMetrics)) {
+      customMetricDeltaPct[k] = calcDeltaPct(v, prevCustomMetrics[k]);
+    }
+
+    const evalMetricMap: Record<string, number> = {
+      ...latestCustomMetrics,
+      usage: latest.usage,
+      outcome: latest.outcome,
+      submitted: latestSubmitted,
+      failed: latestFailed,
+      succeeded: latestSucceeded,
+      adopted: latestAdopted,
+      failure_rate: failureRate,
+      adoption_rate: adoptionRate,
+    };
+    const evalDeltaPctMap: Record<string, number | null> = {
+      ...customMetricDeltaPct,
+      usage: prev ? calcDeltaPct(latest.usage, prev.usage) : null,
+      outcome: prev ? calcDeltaPct(latest.outcome, prev.outcome) : null,
+      submitted: prev ? calcDeltaPct(latestSubmitted, prev.submitted ?? 0) : null,
+      failed: prev ? calcDeltaPct(latestFailed, prev.failed ?? 0) : null,
+      succeeded: prev ? calcDeltaPct(latestSucceeded, prev.succeeded ?? 0) : null,
+      adopted: prev ? calcDeltaPct(latestAdopted, prev.adopted ?? 0) : null,
+      failure_rate: failureRateDelta,
+      adoption_rate: adoptionRateDelta,
+    };
+
+    const customAlertHits: CustomAlertHit[] = [];
+    for (const rule of customAlertRules) {
+      if (!rule.isActive || rule.conditions.length === 0) continue;
+      const results = rule.conditions.map((c) =>
+        evaluateCustomCondition(c, evalMetricMap, evalDeltaPctMap)
+      );
+      if (results.every((r) => r.matched)) {
+        const summary = results.map((r) => r.detail).join(" 且 ");
+        customAlertHits.push({
+          ruleId: rule.id,
+          name: rule.name,
+          severity: rule.severity,
+          summary,
+          actionNote: rule.actionNote || `触发自定义规则【${rule.name}】，建议及时跟进核查`,
+        });
+      }
+    }
+
+    if (customAlertHits.length > 0) {
+      if (!riskTags.includes("自定义规则预警")) {
+        riskTags.push("自定义规则预警");
+      }
+      for (const hit of customAlertHits) {
+        const memTag = graceRule
+          ? `（已登记宽限至 ${graceRule.valid_until}）`
+          : interventionRule
+          ? `（已在干预观察至 ${interventionRule.valid_until}）`
+          : "";
+        secondaryRiskNotes.push(`自定义预警【${hit.name}】：${hit.summary}${memTag}`);
+      }
+    }
+
     if (secondaryRiskNotes.length > 0) {
       recommendedAction += `；⚠️ 并发风险：${secondaryRiskNotes.join("；")}`;
     }
@@ -388,15 +526,22 @@ export function evaluateEntities(
       active_memory_rule: activeRule,
       active_memory_rules: activeMemoryRules,
       recommended_action: recommendedAction,
-      history: historyRows.map((h) => ({
-        period: h.period,
-        usage: h.usage,
-        outcome: h.outcome,
-        submitted: h.submitted ?? 0,
-        failed: h.failed ?? 0,
-        succeeded: h.succeeded ?? 0,
-        adopted: h.adopted ?? 0,
-      })),
+      custom_metrics: latestCustomMetrics,
+      custom_metric_delta_pct: customMetricDeltaPct,
+      custom_alert_hits: customAlertHits,
+      history: historyRows.map((h) => {
+        const cm = parseCustomMetricsJson(h.custom_metrics_json);
+        return {
+          period: h.period,
+          usage: h.usage,
+          outcome: h.outcome,
+          submitted: h.submitted ?? 0,
+          failed: h.failed ?? 0,
+          succeeded: h.succeeded ?? 0,
+          adopted: h.adopted ?? 0,
+          ...(Object.keys(cm).length > 0 ? { custom_metrics: cm } : {}),
+        };
+      }),
     });
   }
 
@@ -414,6 +559,7 @@ export function evaluateEntities(
   evaluations.sort(
     (a, b) =>
       order[a.effective_tier] - order[b.effective_tier] ||
+      b.custom_alert_hits.length - a.custom_alert_hits.length ||
       b.failure_rate - a.failure_rate ||
       b.latest_usage - a.latest_usage
   );

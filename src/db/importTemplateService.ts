@@ -1,13 +1,17 @@
 import { getDb } from "./index.js";
 import type { CanonicalField } from "./csvImporter.js";
 import type { MultiTableJoinStrategy, MultiTableRole } from "./multiTableImporter.js";
+import type { CustomMetricColumnConfig, EventPivotConfig } from "../types.js";
 
 export interface ImportTableTemplateConfig {
   tableName: string;
   role: MultiTableRole;
   joinKeyColumn?: string;
   periodColumn?: string;
+  defaultPeriod?: string;
   columnMapping?: Partial<Record<CanonicalField, string>>;
+  customMetricColumns?: CustomMetricColumnConfig[];
+  eventPivot?: EventPivotConfig;
 }
 
 export interface ImportTemplate {
@@ -68,7 +72,13 @@ export function saveImportTemplate(input: {
     role: t.role === "dimension" || t.role === "fact" ? t.role : "auto",
     joinKeyColumn: t.joinKeyColumn?.trim() || undefined,
     periodColumn: t.periodColumn?.trim() || undefined,
+    defaultPeriod: t.defaultPeriod?.trim() || undefined,
     columnMapping: t.columnMapping || undefined,
+    customMetricColumns:
+      Array.isArray(t.customMetricColumns) && t.customMetricColumns.length > 0
+        ? t.customMetricColumns
+        : undefined,
+    eventPivot: t.eventPivot?.enabled ? t.eventPivot : undefined,
   }));
 
   const db = getDb();

@@ -4,6 +4,7 @@ import { getDb } from "../db/index.js";
 import { evaluateEntities } from "../rules/healthClassifier.js";
 import { getDomainProfile } from "../rules/domainProfileService.js";
 import { getRuleThresholds, listSegmentPolicies } from "../rules/ruleConfigService.js";
+import { listCustomAlertRules } from "../rules/customMetricsService.js";
 import { generateInspectionReports, type GeneratedReports } from "../llm/client.js";
 import type {
   DomainProfile,
@@ -121,6 +122,7 @@ export class OpsWorker {
         // 2. 执行健康度分级规则引擎（加载持久化阈值 + 分层策略 + 行业场景术语 + 跨周期记忆）
         const thresholds = getRuleThresholds();
         const segmentPolicies = listSegmentPolicies();
+        const customAlertRules = listCustomAlertRules(true);
         const domain = getDomainProfile();
         const { periodLabel, evaluations } = evaluateEntities(
           usageRows,
@@ -128,7 +130,8 @@ export class OpsWorker {
           targetPeriod,
           thresholds,
           domain,
-          segmentPolicies
+          segmentPolicies,
+          customAlertRules
         );
 
         // 3. 调用大模型（或离线演示引擎）生成周期报告与按负责人分组的话术

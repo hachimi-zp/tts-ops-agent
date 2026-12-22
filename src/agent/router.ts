@@ -13,6 +13,10 @@ import { evaluateEntities } from "../rules/healthClassifier.js";
 import { getDomainProfile } from "../rules/domainProfileService.js";
 import { getRuleThresholds, listSegmentPolicies } from "../rules/ruleConfigService.js";
 import {
+  getCustomMetricDefinitions,
+  listCustomAlertRules,
+} from "../rules/customMetricsService.js";
+import {
   MemoryService,
   addWeeksToLabel,
   type KnownEntity,
@@ -217,13 +221,15 @@ export class OpsRouter extends EventEmitter {
         .all() as unknown as MemoryRuleRow[];
       const thresholds = getRuleThresholds();
       const segmentPolicies = listSegmentPolicies();
+      const customAlertRules = listCustomAlertRules(true);
       const { periodLabel, evaluations } = evaluateEntities(
         usageRows,
         memoryRules,
         undefined,
         thresholds,
         domain,
-        segmentPolicies
+        segmentPolicies,
+        customAlertRules
       );
 
       const unifiedRes = await runUnifiedAgentTurnWithLlm(text, periodLabel, evaluations, {
@@ -548,13 +554,14 @@ export class OpsRouter extends EventEmitter {
       return { intent: "trigger_inspection" };
     }
 
-    // 6. 运营数据问答
+    // 6. 运营数据问答（含自定义指标与自定义预警规则）
     if (
-      /(哪个|哪些|谁|多少|最严重|排名|排行|汇总|总消耗|潜力|健康|关停|空耗|预警|失败|下载|采纳|确认|导出|流失|badcase|case|查询|查一下|情况|数据|负责人|客户经理|CSM|csm|BD|bd|owner)/i.test(
+      /(哪个|哪些|谁|多少|最严重|最高|最低|前十|top|排名|排行|汇总|总消耗|潜力|健康|关停|空耗|预警|失败|下载|采纳|确认|导出|流失|badcase|case|查询|查一下|情况|数据|自定义预警|自定义规则|羊毛|负责人|客户经理|CSM|csm|BD|bd|owner)/i.test(
         text
       ) ||
       Boolean(findEntityByAnyIdInText(text, knownEntities)) ||
-      knownEntities.some((c) => text.includes(c.name))
+      knownEntities.some((c) => text.includes(c.name)) ||
+      getCustomMetricDefinitions().some((m) => text.includes(m.label) || text.includes(m.key))
     ) {
       return { intent: "query_analytics" };
     }
@@ -579,6 +586,7 @@ export class OpsRouter extends EventEmitter {
 
     const thresholds = getRuleThresholds();
     const segmentPolicies = listSegmentPolicies();
+    const customAlertRules = listCustomAlertRules(true);
     const domain = getDomainProfile();
     const { periodLabel, evaluations } = evaluateEntities(
       usageRows,
@@ -586,7 +594,8 @@ export class OpsRouter extends EventEmitter {
       undefined,
       thresholds,
       domain,
-      segmentPolicies
+      segmentPolicies,
+      customAlertRules
     );
 
     const llmResult = await answerOpsQuestionWithLlm(question, periodLabel, evaluations, {
@@ -658,13 +667,73 @@ export class OpsRouter extends EventEmitter {
         specificEntity.risk_tags.length > 0
           ? `\n• 风险标签：${specificEntity.risk_tags.join(" / ")}`
           : "";
+      const customEntries = Object.entries(specificEntity.custom_metrics || {});
+      const customNote =
+        customEntries.length > 0
+          ? `\n• 自定义指标：${customEntries
+              .map(([k, v]) => {
+                const dp = specificEntity.custom_metric_delta_pct?.[k];
+                const deltaStr =
+                  dp !== null && dp !== undefined ? `（周环比 ${dp >= 0 ? "+" : ""}${dp}%）` : "";
+                return `${k} ${fmt(v)}${deltaStr}`;
+              })
+              .join(" | ")}`
+          : "";
       return [
         `🔎 ${domain.entityLabel}「${specificEntity.name}」（${domain.idLabel}: ${specificEntity.id} | ${domain.ownerLabel}：${specificEntity.owner}）最新诊断：`,
         `• 当前有效分级：【${specificEntity.effective_tier}】（流失信号：${specificEntity.churn_risk_signal}）${riskNote}`,
         `• 本期漏斗（${periodLabel}）：${domain.submittedLabel} ${specificEntity.latest_submitted} 次 → ${domain.failedLabel} ${specificEntity.latest_failed} 次（**${specificEntity.failure_rate}%**）→ ${domain.succeededLabel} ${specificEntity.latest_succeeded} 次 → ${domain.adoptedLabel} ${specificEntity.latest_adopted} 次（**${specificEntity.adoption_rate}%**）`,
-        `• 资源与产出：${domain.usageLabel} ${fmt(specificEntity.latest_usage)} ${domain.usageUnit} | ${domain.outcomeLabel} ${fmt(specificEntity.latest_outcome)} ${domain.outcomeUnit}`,
+        `• 资源与产出：${domain.usageLabel} ${fmt(specificEntity.latest_usage)} ${domain.usageUnit} | ${domain.outcomeLabel} ${fmt(specificEntity.latest_outcome)} ${domain.outcomeUnit}${customNote}`,
         `• 建议动作：${specificEntity.recommended_action}${memNote}`,
         `• 近 4 期漏斗走势：\n   • ${historyText}`,
+      ].join("\n");
+    }
+
+    // 1.2 查询自定义指标排行或自定义预警规则命中清单
+    const customDefs = getCustomMetricDefinitions();
+    const matchedCustomMetric = customDefs.find(
+      (m) => question.includes(m.label) || question.includes(m.key)
+    );
+    if (matchedCustomMetric) {
+      const wantDrop = /(跌|降|低|少|差)/.test(question);
+      const ranked = evaluations
+        .filter((e) => e.custom_metrics?.[matchedCustomMetric.key] !== undefined)
+        .sort((a, b) => {
+          if (wantDrop && /(环比|波动|跌幅)/.test(question)) {
+            const da = a.custom_metric_delta_pct?.[matchedCustomMetric.key] ?? 9999;
+            const dbv = b.custom_metric_delta_pct?.[matchedCustomMetric.key] ?? 9999;
+            return da - dbv;
+          }
+          const va = a.custom_metrics[matchedCustomMetric.key] || 0;
+          const vb = b.custom_metrics[matchedCustomMetric.key] || 0;
+          return wantDrop ? va - vb : vb - va;
+        })
+        .slice(0, 10);
+      return [
+        `📊 **${periodLabel} 自定义指标「${matchedCustomMetric.label}」${wantDrop ? "偏低/下跌" : "TOP"} 榜单（共 ${ranked.length} 个）**：`,
+        ...ranked.map((e, idx) => {
+          const val = e.custom_metrics[matchedCustomMetric.key];
+          const dp = e.custom_metric_delta_pct?.[matchedCustomMetric.key];
+          const deltaStr =
+            dp !== null && dp !== undefined ? `（周环比 ${dp >= 0 ? "+" : ""}${dp}%）` : "";
+          return `${idx + 1}. **${e.name}**（${e.id} | ${domain.ownerLabel}: ${e.owner}）：**${fmt(val)}** ${matchedCustomMetric.unit}${deltaStr}`;
+        }),
+      ].join("\n");
+    }
+
+    if (/(自定义预警|自定义规则|羊毛|规则命中)/.test(question)) {
+      const hits = evaluations.filter((e) => e.custom_alert_hits.length > 0);
+      if (hits.length === 0) {
+        return `✅ ${periodLabel} 周期暂无命中自定义预警规则的${domain.entityLabel}。`;
+      }
+      return [
+        `🎯 **${periodLabel} 周期命中自定义预警规则清单（共 ${hits.length} 个）**：`,
+        ...hits.slice(0, 15).map(
+          (e) =>
+            `• **${e.name}**（${e.id} | ${domain.ownerLabel}: ${e.owner}）：${e.custom_alert_hits
+              .map((h) => `【${h.name}】${h.summary}`)
+              .join("；")}`
+        ),
       ].join("\n");
     }
 

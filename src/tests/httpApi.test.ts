@@ -259,10 +259,38 @@ async function runHttpApiTests(): Promise<void> {
     const chatJson = (await chatResp.json()) as any;
     assert.equal(chatJson.sessionId, "http_sess_1");
     assert.ok(String(chatJson.reply).includes("非标企业A"));
+
+    // v0.9 自定义指标与自定义预警 HTTP CRUD 验证
+    const putCmResp = await fetch(`${baseUrl}/api/custom-metrics`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        customMetrics: [{ key: "退款额", label: "退款额", unit: "元", aggregation: "sum" }],
+      }),
+    });
+    assert.equal(putCmResp.status, 200);
+    assert.equal(((await putCmResp.json()) as any).customMetrics.length, 1);
+
+    const postCaResp = await fetch(`${baseUrl}/api/custom-alerts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "HTTP测试自定义预警",
+        conditions: [{ metricKey: "usage", operator: ">", value: 100000 }],
+      }),
+    });
+    assert.equal(postCaResp.status, 200);
+    const createdCa = ((await postCaResp.json()) as any).rule;
+    assert.ok(createdCa.id > 0);
+
+    const delCaResp = await fetch(`${baseUrl}/api/custom-alerts/${createdCa.id}`, {
+      method: "DELETE",
+    });
+    assert.equal(delCaResp.status, 200);
     console.log("   ✅ Step 6 通过！\n");
 
     console.log("================================================================");
-    console.log("🎉 v0.7–v0.8 端到端 HTTP 集成测试全部 100% 通过！");
+    console.log("🎉 v0.7–v0.9 端到端 HTTP 集成测试全部 100% 通过！");
     console.log("================================================================");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

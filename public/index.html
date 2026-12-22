@@ -131,6 +131,7 @@
             <button class="filter-pill" data-tier="宽限期观察" type="button">🟣 宽限期观察</button>
             <button class="filter-pill" data-tier="潜力观察" type="button">🌟 潜力观察</button>
             <button class="filter-pill" data-tier="健康高产" type="button">🟢 健康高产</button>
+            <button class="filter-pill" id="filterCustomAlertPill" data-tier="CUSTOM_ALERT" type="button">🎯 自定义预警</button>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -451,7 +452,7 @@
         <div class="rules-form-grid">
           <div class="rule-field">
             <label class="form-label" id="lblRuleHighBurn" for="ruleHighBurnUsage">空耗消耗下限（usage &gt;）</label>
-            <input type="number" id="ruleHighBurnUsage" class="text-input" min="1000" step="10000" />
+            <input type="number" id="ruleHighBurnUsage" class="text-input" min="1" step="100" />
           </div>
           <div class="rule-field">
             <label class="form-label" id="lblRuleLowOutcome" for="ruleLowOutcome">空耗产出上限（outcome &lt;）</label>
@@ -487,19 +488,19 @@
           </div>
           <div class="rule-field">
             <label class="form-label" for="ruleHealthyUsage">健康高产消耗下限（&ge;）</label>
-            <input type="number" id="ruleHealthyUsage" class="text-input" min="1000" step="10000" />
+            <input type="number" id="ruleHealthyUsage" class="text-input" min="1" step="100" />
           </div>
           <div class="rule-field">
             <label class="form-label" for="ruleHealthyOutcome">健康高产产出下限（&ge;）</label>
-            <input type="number" id="ruleHealthyOutcome" class="text-input" min="1000" step="5000" />
+            <input type="number" id="ruleHealthyOutcome" class="text-input" min="1" step="100" />
           </div>
           <div class="rule-field">
             <label class="form-label" for="rulePotentialMaxUsage">潜力观察消耗上限（&lt;）</label>
-            <input type="number" id="rulePotentialMaxUsage" class="text-input" min="1000" step="10000" />
+            <input type="number" id="rulePotentialMaxUsage" class="text-input" min="1" step="100" />
           </div>
           <div class="rule-field">
             <label class="form-label" for="rulePotentialOutcome">潜力观察产出下限（&ge;）</label>
-            <input type="number" id="rulePotentialOutcome" class="text-input" min="1000" step="5000" />
+            <input type="number" id="rulePotentialOutcome" class="text-input" min="1" step="100" />
           </div>
         </div>
 
@@ -513,6 +514,48 @@
             <input type="number" id="segHighBurnInput" class="text-input" placeholder="空耗消耗下限 (可选)" />
             <input type="number" id="segFailPctInput" class="text-input" placeholder="高失败率 % (可选)" />
             <button type="button" id="segSaveBtn" class="btn btn-outline btn-sm">＋ 保存分层覆盖</button>
+          </div>
+        </div>
+
+        <div class="segment-policy-box" style="margin-top:12px;">
+          <div class="segment-policy-head">
+            <strong>🎯 自定义预警条件（无需写公式，支持内置与自定义指标单/双条件组合）</strong>
+          </div>
+          <div id="customAlertsList" class="segment-policies-list"></div>
+          <div class="custom-alert-builder">
+            <div class="custom-alert-row">
+              <input type="text" id="caNameInput" class="text-input" placeholder="规则名称，如：领券未用羊毛号 / 流量骤降预警" />
+              <input type="text" id="caActionInput" class="text-input" placeholder="排查建议（可选），如：核查是否批量羊毛注册" />
+            </div>
+            <div class="custom-alert-cond-row">
+              <span class="cond-prefix">如果</span>
+              <select id="caMetric1" class="text-input"></select>
+              <select id="caOp1" class="text-input">
+                <option value=">">大于 (&gt;)</option>
+                <option value=">=">大于等于 (&ge;)</option>
+                <option value="<">小于 (&lt;)</option>
+                <option value="<=">小于等于 (&le;)</option>
+                <option value="==">等于 (=)</option>
+                <option value="delta_up_pct">周环比上涨 &ge; (%)</option>
+                <option value="delta_down_pct">周环比下跌 &ge; (%)</option>
+              </select>
+              <input type="number" id="caVal1" class="text-input" placeholder="阈值，如 1000" step="any" />
+            </div>
+            <div class="custom-alert-cond-row">
+              <span class="cond-prefix">且</span>
+              <select id="caMetric2" class="text-input"></select>
+              <select id="caOp2" class="text-input">
+                <option value=">">大于 (&gt;)</option>
+                <option value=">=">大于等于 (&ge;)</option>
+                <option value="<">小于 (&lt;)</option>
+                <option value="<=">小于等于 (&le;)</option>
+                <option value="==">等于 (=)</option>
+                <option value="delta_up_pct">周环比上涨 &ge; (%)</option>
+                <option value="delta_down_pct">周环比下跌 &ge; (%)</option>
+              </select>
+              <input type="number" id="caVal2" class="text-input" placeholder="可选第二条件阈值" step="any" />
+              <button type="button" id="caAddBtn" class="btn btn-primary btn-sm">＋ 添加预警</button>
+            </div>
           </div>
         </div>
       </div>

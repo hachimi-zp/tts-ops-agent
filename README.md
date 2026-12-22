@@ -1,10 +1,10 @@
-# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.8.0`）
+# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.9.0`）
 
 [![CI](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-brightgreen.svg)](https://nodejs.org/)
 
-> 一个面向 **任意 AI API / AIGC 产品 / 企业级 SaaS 商业化运营与客户留存排查** 场景的本地开箱即用 Agent 项目。采用 **领域无关通用 Schema（`id / name / owner / segment / period / usage / outcome`）+ 零依赖多 Sheet `.xlsx` & GBK CSV 多表关联导入 + 可视化列映射与持久化模板 + 实体趋势诊断抽屉 + 周环比突变与客群分层阈值 + 多轮读写统一 Tool Calling（写前确认流）+ 内置标准 MCP Server + SQLite WAL 本地持久化 + Watchdog 超时熔断 + 飞书双向回调闭环** 架构。
+> 一个面向 **任意行业商业化运营与客户健康诊断** 的本地开箱即用 Agent 项目。采用 **自定义核心指标 & 无公式条件预警 + 原始流水表自动算账（替代 Excel 透视表）+ 零依赖大体积多 Sheet `.xlsx` & GBK CSV 多表关联导入 + 实体趋势诊断抽屉 + 周环比突变与客群分层阈值 + 跨周期业务记忆闭环 + 多轮读写统一 Tool Calling + 内置标准 MCP Server** 架构。
 
 ---
 
@@ -100,8 +100,10 @@ flowchart TB
     Output -.-> FeishuCB
 ```
 
-### 核心工程亮点（`v0.5` → `v0.8`）
-- **零依赖多 Sheet `.xlsx` & GBK CSV 导入（v0.7–v0.8）**：纯 TypeScript + `node:zlib` 原生解析 OOXML `.xlsx` 工作簿（支持多 Sheet、共享字符串表与 Excel 序列日期转 `YYYY-MM-DD`），配合 GBK/GB18030 自动转码、自然日期归桶 ISO 周、可视化列映射与模板持久化（`import_templates`），彻底打通日常报表最后一公里。
+### 核心工程亮点（`v0.5` → `v0.9`）
+- **任意业务自定义指标 & 无公式条件预警（v0.9）**：打破固定漏斗模板，导入任意表格时可直接勾选最多 6 个自定义数字列（支持按周求和/均值/最大值，例如 `成交额 / 退款额 / 复购率 / 赠送积分 / 日均篇均分发`），并在控制台规则弹窗中像搭积木一样配置单/双条件预警（支持 `>` / `<` / `>=` / `<=` / `==` 及 `周环比涨跌幅 %`），看板、趋势抽屉、巡检周报、对话问答与负责人沟通话术全自动联动。
+- **原始流水表自动算账引擎（v0.9，替代 Excel 透视表）**：自动探测含 `变动类型`（如 `获取(+) / 消耗(-) / 回滚(+)`）或 `状态`（如 `成功 / 失败 / 超时 / 已下载`）的原始操作流水表，一键配置各事件标签的算账口径后，即可从数万行明细直接汇总出每户净消耗、回滚失败率与赠送额度，并支持保存到导入模板下周 1 秒复用。
+- **零依赖大体积多 Sheet `.xlsx` & GBK CSV 导入（v0.7–v0.8.2）**：延迟 ZIP 索引 + 高速线性扫描器（支持 150MB 级超大 Sheet XML、自动跳过无关透视表缓存与 0 行占位页），配合 Excel 百万空白逗号尾行过滤、高比例 `ak="0"` 伪主键防坍塌保护、文件名周期自动推断与映射模板持久化。
 - **实体详情诊断抽屉 & 零依赖 SVG 趋势图（v0.7）**：点击看板任意主体即可滑出侧边诊断抽屉，内置纯原生 SVG 双折线/柱状趋势图（失败率 vs 采纳率、资源消耗 vs 业务产出）、近 4 周明细与一键快捷录入宽限/干预记忆表单。
 - **周环比突变预警 & 客群分层阈值（v0.8）**：除绝对红线外，支持配置周环比失败率飙升（默认 `+15pp`）与采纳率骤降（默认 `-25pp`）提前打出 `环比突变预警` 标签；并支持按 `segment`（如 `KA` / `SMB` / `Trial`）配置差异化覆盖阈值，未覆盖项自动继承全局规则。
 - **多轮会话指代消歧 & 读写统一 Tool Calling 确认流（v0.8）**：会话状态持久化在 `chat_sessions`，支持“查完异常清单后直接说 `给第一个客户加2周干预观察`”；在线模式将 7 个只读工具与 3 个写提案工具统一交给 LLM 调度，写操作先返回结构化确认卡片（Human-in-the-loop），用户确认后才真正落库。
@@ -236,7 +238,8 @@ npm run inspect              # 手动立即触发一次全链路巡检
 npm run chat                 # 终端多轮自然语言对话模式
 npm run mcp                  # 以标准 MCP Server (stdio) 启动供外部 AI 客户端接入
 npm run memory:list          # 查看当前生效的跨周期记忆
-npm run test:all             # 一键运行 TypeScript 检查 + 全部 8 套自动化测试
+npm run test:all             # 一键运行 TypeScript 检查 + 全部 9 套自动化测试
+npm run test:v09             # 运行 v0.9 通用化测试（自定义指标 / 自定义预警 / 原始流水自动算账）
 npm run test:p1              # 运行 v0.8 专项测试（XLSX多Sheet / 环比&分层 / 多轮确认 / MCP Stdio）
 npm run test:http            # 运行真实本地 HTTP API 端到端集成测试
 npm run watchdog:test        # 验证 Watchdog 60s 超时熔断告警

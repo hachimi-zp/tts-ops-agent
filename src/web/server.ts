@@ -24,6 +24,13 @@ import {
   updateRuleThresholds,
   upsertSegmentPolicy,
 } from "../rules/ruleConfigService.js";
+import {
+  createCustomAlertRule,
+  deleteCustomAlertRule,
+  getCustomMetricDefinitions,
+  listCustomAlertRules,
+  saveCustomMetricDefinitions,
+} from "../rules/customMetricsService.js";
 import { buildSampleCsvTemplate, importUsageCsv } from "../db/csvImporter.js";
 import {
   importMultiTables,
@@ -45,9 +52,13 @@ import {
 } from "../integrations/feishu.js";
 import { hasValidApiKey } from "../llm/client.js";
 import type {
+  CustomMetricColumnConfig,
+  CustomMetricDefinition,
+  CustomRuleCondition,
   DomainPresetId,
   DomainProfile,
   EntityEvaluation,
+  EventPivotConfig,
   InspectionResult,
   MemoryRuleRow,
   RuleThresholds,
@@ -86,7 +97,8 @@ function buildOwnerScriptCards(
       e.raw_tier === "建议关停" ||
       e.raw_tier === "空耗预警" ||
       e.raw_tier === "高失败预警" ||
-      e.raw_tier === "低采纳预警"
+      e.raw_tier === "低采纳预警" ||
+      e.custom_alert_hits.length > 0
   );
   const byOwner = new Map<string, EntityEvaluation[]>();
   for (const item of abnormal) {
@@ -126,6 +138,11 @@ function buildOwnerScriptCards(
           )} ${domain.usageUnit}，${domain.outcomeLabel} ${fmtNum(c.latest_outcome)} ${
             domain.outcomeUnit
           }），麻烦 48 小时内联系确认是否为异常重试或尚未上线。`
+        );
+      } else if (c.custom_alert_hits.length > 0) {
+        const hitStr = c.custom_alert_hits.map((h) => `【${h.name}】${h.summary}`).join("；");
+        lines.push(
+          `${idx}. 【自定义规则预警】${c.name}（${domain.idLabel}: ${c.id}）：触发 ${hitStr}，烦请及时核查跟进~`
         );
       } else {
         const rule = c.active_memory_rule;
@@ -227,6 +244,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
 
   const ruleThresholds = getRuleThresholds();
   const segmentPolicies = listSegmentPolicies();
+  const customMetrics = getCustomMetricDefinitions();
+  const customAlertRules = listCustomAlertRules();
   const domainProfile = getDomainProfile();
   const { periodLabel, evaluations } = evaluateEntities(
     usageRows,
@@ -234,7 +253,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
     undefined,
     ruleThresholds,
     domainProfile,
-    segmentPolicies
+    segmentPolicies,
+    customAlertRules.filter((r) => r.isActive)
   );
 
   const totalUsage = evaluations.reduce((s, e) => s + e.latest_usage, 0);
@@ -262,8 +282,10 @@ function buildDashboardSnapshot(router: OpsRouter) {
       e.raw_tier === "建议关停" ||
       e.raw_tier === "空耗预警" ||
       e.raw_tier === "高失败预警" ||
-      e.raw_tier === "低采纳预警"
+      e.raw_tier === "低采纳预警" ||
+      e.custom_alert_hits.length > 0
   );
+  const customAlertCount = evaluations.filter((e) => e.custom_alert_hits.length > 0).length;
   const highRiskUsage = [...shutdownList, ...warningList].reduce(
     (s, e) => s + e.latest_usage,
     0
@@ -285,6 +307,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
     domainPresets: listDomainPresets(),
     ruleThresholds,
     segmentPolicies,
+    customMetrics,
+    customAlertRules,
     kpi: {
       totalEntities: evaluations.length,
       totalUsage,
@@ -296,6 +320,7 @@ function buildDashboardSnapshot(router: OpsRouter) {
       overallFailureRate,
       overallAdoptionRate,
       abnormalEntityCount: abnormalRawList.length,
+      customAlertCount,
       shutdownCount: shutdownList.length,
       warningCount: warningList.length,
       highFailCount: highFailList.length,
@@ -527,6 +552,78 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         return;
       }
 
+      if (method === "GET" && pathname === "/api/custom-metrics") {
+        sendJson(res, 200, { ok: true, customMetrics: getCustomMetricDefinitions() });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/custom-metrics") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as {
+              customMetrics?: Array<Partial<CustomMetricDefinition>>;
+              mode?: "replace" | "merge";
+            })
+          : {};
+        const saved = saveCustomMetricDefinitions(
+          body.customMetrics || [],
+          body.mode === "merge" ? "merge" : "replace"
+        );
+        sendJson(res, 200, { ok: true, customMetrics: saved, message: `已保存 ${saved.length} 项自定义核心指标` });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/custom-alerts") {
+        sendJson(res, 200, { ok: true, customAlertRules: listCustomAlertRules() });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/custom-alerts") {
+        const raw = await readRequestBody(req);
+        const body = raw
+          ? (JSON.parse(raw) as {
+              name?: string;
+              severity?: "critical" | "warning" | "info";
+              conditions?: CustomRuleCondition[];
+              actionNote?: string;
+            })
+          : {};
+        const created = createCustomAlertRule({
+          name: body.name || "",
+          severity: body.severity,
+          conditions: body.conditions || [],
+          actionNote: body.actionNote,
+        });
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          rule: created,
+          customAlertRules: listCustomAlertRules(),
+          ack,
+          message: `已新增自定义预警规则「${created.name}」，并已触发重新巡检工单 ${ack.taskId}`,
+        });
+        return;
+      }
+
+      const customAlertDelMatch = pathname.match(/^\/api\/custom-alerts\/(\d+)$/);
+      if (method === "DELETE" && customAlertDelMatch) {
+        const ruleId = Number(customAlertDelMatch[1]);
+        const ok = deleteCustomAlertRule(ruleId);
+        if (!ok) {
+          sendJson(res, 404, { ok: false, error: `未找到自定义预警规则 #${ruleId}` });
+          return;
+        }
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          deletedId: ruleId,
+          customAlertRules: listCustomAlertRules(),
+          ack,
+          message: `已删除自定义预警规则 #${ruleId}，并触发重新巡检`,
+        });
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/import-csv") {
         const raw = await readRequestBody(req);
         const body = raw
@@ -535,6 +632,8 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
               mode?: "upsert" | "replace";
               defaultPeriod?: string;
               sourceName?: string;
+              customMetricColumns?: CustomMetricColumnConfig[];
+              eventPivot?: EventPivotConfig;
             })
           : {};
         const csvText = (body.csvText || "").trim();
@@ -546,6 +645,8 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         const result = importUsageCsv(csvText, mode, {
           defaultPeriod: body.defaultPeriod,
           sourceName: body.sourceName,
+          customMetricColumns: body.customMetricColumns,
+          eventPivot: body.eventPivot,
         });
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {

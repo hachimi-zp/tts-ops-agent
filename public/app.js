@@ -278,6 +278,12 @@ function renderDashboard(data) {
   document.getElementById("kpiGraceSub").textContent =
     `空耗占 ${kpi.wasteRatio}% · 宽限 ${kpi.graceCount} 个 · 干预复测 ${kpi.interventionCount} 个`;
 
+  const customAlertPill = document.getElementById("filterCustomAlertPill");
+  if (customAlertPill) {
+    const cnt = kpi.customAlertCount || 0;
+    customAlertPill.textContent = cnt > 0 ? `🎯 自定义预警 (${cnt})` : "🎯 自定义预警";
+  }
+
   renderEntityTable();
   renderWeeklyReport();
   renderOwnerScripts();
@@ -288,9 +294,13 @@ function renderDashboard(data) {
 function renderEntityTable() {
   const tbody = document.getElementById("entityTableBody");
   const d = getDomain();
-  const list = (state.dashboard?.evaluations || []).filter((item) =>
-    state.activeTierFilter === "ALL" ? true : item.effective_tier === state.activeTierFilter
-  );
+  const list = (state.dashboard?.evaluations || []).filter((item) => {
+    if (state.activeTierFilter === "ALL") return true;
+    if (state.activeTierFilter === "CUSTOM_ALERT") {
+      return Array.isArray(item.custom_alert_hits) && item.custom_alert_hits.length > 0;
+    }
+    return item.effective_tier === state.activeTierFilter;
+  });
 
   if (list.length === 0) {
     tbody.innerHTML = `<tr><td colspan="8" class="empty-state">当前筛选条件下暂无${escapeHtml(d.entityLabel)}数据</td></tr>`;
@@ -324,11 +334,33 @@ function renderEntityTable() {
         c.segment && c.segment !== "Standard"
           ? ` <span class="badge badge-potential" style="font-size:10px;padding:1px 6px;">${escapeHtml(c.segment)}</span>`
           : "";
+      const activeCustomDefs = (state.dashboard?.customMetrics || []).slice(0, 3);
+      const customPillsHtml =
+        activeCustomDefs.length > 0 && c.custom_metrics
+          ? `<div class="custom-metric-pills">${activeCustomDefs
+              .filter((m) => c.custom_metrics[m.key] !== undefined)
+              .map((m) => {
+                const v = c.custom_metrics[m.key];
+                const dp = c.custom_metric_delta_pct?.[m.key];
+                const dpStr =
+                  dp !== null && dp !== undefined ? ` (${dp >= 0 ? "+" : ""}${dp}%)` : "";
+                return `<span class="custom-metric-pill">${escapeHtml(m.label)}: <strong>${fmtNum(v)}</strong>${escapeHtml(m.unit)}${dpStr}</span>`;
+              })
+              .join("")}</div>`
+          : "";
+      const customAlertBadge =
+        Array.isArray(c.custom_alert_hits) && c.custom_alert_hits.length > 0
+          ? c.custom_alert_hits
+              .slice(0, 2)
+              .map((h) => `<div class="secondary-risk-pill" title="${escapeHtml(h.summary)}">🎯 ${escapeHtml(h.name)}</div>`)
+              .join("")
+          : "";
       return `
       <tr class="clickable-row" data-entity-id="${escapeHtml(c.id)}" title="点击查看近 4 期趋势图与快捷记忆操作">
         <td>
           <div class="customer-name">${escapeHtml(c.name)}${segPill}</div>
           <span class="ak-code">${escapeHtml(c.id)}</span>
+          ${customPillsHtml}
         </td>
         <td>${escapeHtml(c.owner)}</td>
         <td class="num">
@@ -348,7 +380,7 @@ function renderEntityTable() {
           <div class="metric-sub">${escapeHtml(d.outcomeLabel)} ${fmtWan(c.latest_outcome)}</div>
         </td>
         <td class="center">${c.consecutive_anomaly_periods > 0 ? `${c.consecutive_anomaly_periods} 期` : "-"}</td>
-        <td>${getTierBadge(c.effective_tier)}${secondaryPill}</td>
+        <td>${getTierBadge(c.effective_tier)}${customAlertBadge}${secondaryPill}</td>
         <td>${escapeHtml(c.recommended_action)}</td>
       </tr>
     `;
@@ -514,6 +546,72 @@ function openEntityDrawer(entityId) {
     )
     .join("");
 
+  const customMetricDefs = state.dashboard?.customMetrics || [];
+  const customMetricKeys =
+    customMetricDefs.length > 0
+      ? customMetricDefs.map((m) => m.key)
+      : Object.keys(entity.custom_metrics || {});
+  let customMetricsDrawerHtml = "";
+  if (customMetricKeys.length > 0) {
+    const kpiCardsHtml = customMetricKeys
+      .slice(0, 6)
+      .map((k) => {
+        const def = customMetricDefs.find((m) => m.key === k) || { label: k, unit: "" };
+        const val = entity.custom_metrics?.[k] ?? 0;
+        const dp = entity.custom_metric_delta_pct?.[k];
+        const dpTag =
+          dp !== null && dp !== undefined
+            ? `<div class="metric-sub">周环比 ${dp >= 0 ? "+" : ""}${dp}%</div>`
+            : "";
+        return `
+          <div class="drawer-custom-kpi">
+            <div class="metric-sub">${escapeHtml(def.label)}</div>
+            <div class="metric-main">${fmtNum(val)} ${escapeHtml(def.unit)}</div>
+            ${dpTag}
+          </div>`;
+      })
+      .join("");
+
+    const cmHist = (entity.history || []).slice(-8).map((h) => ({
+      period: h.period,
+      m0: Number(h.custom_metrics?.[customMetricKeys[0]] || 0),
+      m1: customMetricKeys[1] ? Number(h.custom_metrics?.[customMetricKeys[1]] || 0) : 0,
+    }));
+    const d0 = customMetricDefs.find((m) => m.key === customMetricKeys[0]) || { label: customMetricKeys[0], unit: "" };
+    const d1 = customMetricKeys[1]
+      ? customMetricDefs.find((m) => m.key === customMetricKeys[1]) || { label: customMetricKeys[1], unit: "" }
+      : { label: "—", unit: "" };
+    const customSvg = buildDualLineTrendSvg(
+      cmHist,
+      { key: "m0", label: `${d0.label}${d0.unit ? ` (${d0.unit})` : ""}`, color: "#0284c7" },
+      { key: "m1", label: customMetricKeys[1] ? `${d1.label}${d1.unit ? ` (${d1.unit})` : ""}` : "（单指标）", color: "#d97706" },
+      (v) => fmtWan(Math.round(v))
+    );
+    customMetricsDrawerHtml = `
+      <div class="drawer-section">
+        <h4>📊 自定义核心指标与近周期走势</h4>
+        <div class="drawer-custom-grid">${kpiCardsHtml}</div>
+        ${customSvg}
+      </div>`;
+  }
+
+  const customAlertHitsHtml =
+    Array.isArray(entity.custom_alert_hits) && entity.custom_alert_hits.length > 0
+      ? `<div class="drawer-section">
+          <h4>🎯 命中自定义预警规则</h4>
+          ${entity.custom_alert_hits
+            .map(
+              (h) =>
+                `<div class="drawer-mem-item">
+                  <strong>【${escapeHtml(h.name)}】</strong>
+                  <div class="metric-sub">${escapeHtml(h.summary)}</div>
+                  <div class="metric-sub">建议：${escapeHtml(h.actionNote)}</div>
+                </div>`
+            )
+            .join("")}
+         </div>`
+      : "";
+
   const body = document.getElementById("drawerBody");
   body.innerHTML = `
     <div class="drawer-section">
@@ -525,6 +623,9 @@ function openEntityDrawer(entityId) {
       </div>
       <p class="drawer-action-box">${escapeHtml(entity.recommended_action)}</p>
     </div>
+
+    ${customAlertHitsHtml}
+    ${customMetricsDrawerHtml}
 
     <div class="drawer-section">
       <h4>📈 漏斗健康趋势（失败率 vs ${escapeHtml(d.adoptionRateLabel)}）</h4>
@@ -1206,7 +1307,13 @@ async function saveCurrentMultiTemplate() {
           role: t.role,
           joinKeyColumn: t.joinKeyColumn || undefined,
           periodColumn: t.periodColumn || undefined,
+          defaultPeriod: t.defaultPeriod || undefined,
           columnMapping: t.customMapping && Object.keys(t.customMapping).length > 0 ? t.customMapping : undefined,
+          customMetricColumns:
+            Array.isArray(t.customMetricColumns) && t.customMetricColumns.length > 0
+              ? t.customMetricColumns
+              : undefined,
+          eventPivot: t.eventPivot?.enabled ? t.eventPivot : undefined,
         })),
       }),
     });
@@ -1250,12 +1357,21 @@ function applySelectedMultiTemplate() {
     if (cfg.periodColumn && tbl.headers.includes(cfg.periodColumn)) {
       tbl.periodColumn = cfg.periodColumn;
     }
+    if (cfg.defaultPeriod) {
+      tbl.defaultPeriod = cfg.defaultPeriod;
+    }
     if (cfg.columnMapping) {
       const nextMap = {};
       for (const [k, v] of Object.entries(cfg.columnMapping)) {
         if (v && tbl.headers.includes(v)) nextMap[k] = v;
       }
       tbl.customMapping = nextMap;
+    }
+    if (Array.isArray(cfg.customMetricColumns)) {
+      tbl.customMetricColumns = cfg.customMetricColumns.filter((c) => tbl.headers.includes(c.columnName));
+    }
+    if (cfg.eventPivot && cfg.eventPivot.enabled && tbl.headers.includes(cfg.eventPivot.eventTypeColumn)) {
+      tbl.eventPivot = JSON.parse(JSON.stringify(cfg.eventPivot));
     }
     appliedCount++;
   });
@@ -1291,6 +1407,22 @@ function closeCsvModal() {
   document.getElementById("csvImportModal").classList.add("hidden");
 }
 
+function buildDefaultEventPivotState(suggested) {
+  if (!suggested) return null;
+  return {
+    enabled: false,
+    eventTypeColumn: suggested.eventTypeColumn || "",
+    amountColumn: suggested.amountColumn || "",
+    valueMappings: (suggested.distinctValues || []).map((v) => ({
+      value: v.value,
+      count: v.count,
+      action: v.suggestedAction || "ignore",
+      customMetricKey: v.suggestedCustomMetricKey || "",
+      customMetricUnit: v.suggestedCustomMetricUnit || "",
+    })),
+  };
+}
+
 async function addMultiTableFromText(tableName, csvText) {
   const trimmed = String(csvText || "").trim();
   if (!trimmed) return;
@@ -1316,8 +1448,14 @@ async function addMultiTableFromText(tableName, csvText) {
       defaultPeriod: info.suggestedDefaultPeriod || "",
       joinKeyWarning: info.joinKeyWarning || "",
       detectedMapping: info.detectedMapping || {},
+      candidateNumericColumns: info.candidateNumericColumns || [],
+      suggestedEventPivot: info.suggestedEventPivot || null,
+      eventPivot: buildDefaultEventPivotState(info.suggestedEventPivot),
+      customMetricColumns: [],
       customMapping: {},
       showMapping: false,
+      showCustomMetrics: false,
+      showEventPivot: false,
       editingText: false,
     });
     document.getElementById("multiPreviewBox").classList.add("hidden");
@@ -1411,8 +1549,14 @@ function handleMultiCsvFilesSelected(fileList) {
                 defaultPeriod: s.inspected.suggestedDefaultPeriod || "",
                 joinKeyWarning: s.inspected.joinKeyWarning || "",
                 detectedMapping: s.inspected.detectedMapping || {},
+                candidateNumericColumns: s.inspected.candidateNumericColumns || [],
+                suggestedEventPivot: s.inspected.suggestedEventPivot || null,
+                eventPivot: buildDefaultEventPivotState(s.inspected.suggestedEventPivot),
+                customMetricColumns: [],
                 customMapping: {},
                 showMapping: false,
+                showCustomMetrics: false,
+                showEventPivot: false,
                 editingText: false,
               });
             } else {
@@ -1560,6 +1704,84 @@ function renderMultiTablesList() {
            </div>`
         : "";
 
+      const pivotBannerHtml =
+        t.role === "fact" && t.eventPivot && !t.eventPivot.enabled
+          ? `<div class="pivot-banner-hint">
+              <span>🧾 检测到这是原始流水表（列 <strong>${escapeHtml(t.eventPivot.eventTypeColumn)}</strong> 含 ${t.eventPivot.valueMappings.length} 种状态），可一键自动按事件算账替代透视表</span>
+              <button type="button" class="btn btn-primary btn-sm multi-enable-pivot-btn" data-uid="${escapeHtml(t.uid)}">开启流水自动算账</button>
+             </div>`
+          : "";
+
+      const pivotActionOptions = [
+        ["usage_and_submit", "算入消耗 + 发起任务(+1)"],
+        ["rollback_and_fail", "算入失败/回滚(+1) 并冲减净消耗"],
+        ["custom_metric_sum", "计入自定义指标（按数值求和）"],
+        ["custom_metric_count", "计入自定义指标（按笔数计次）"],
+        ["submit_only", "仅计入发起任务(+1)"],
+        ["success_only", "仅计入成功任务(+1)"],
+        ["fail_only", "仅计入失败任务(+1)"],
+        ["adopt_only", "仅计入采纳/下载(+1)"],
+        ["outcome_only", "计入有效产出（按数值求和）"],
+        ["ignore", "忽略该类流水"],
+      ];
+
+      const eventPivotHtml =
+        t.role === "fact" && t.eventPivot && (t.eventPivot.enabled || t.showEventPivot)
+          ? `<div class="pivot-config-box">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                <label class="checkbox-inline" style="margin:0;">
+                  <input type="checkbox" class="multi-pivot-enabled" data-uid="${escapeHtml(t.uid)}" ${t.eventPivot.enabled ? "checked" : ""} />
+                  <strong>🧾 启用原始流水按事件自动算账</strong>
+                </label>
+                <span class="metric-sub">事件列：${escapeHtml(t.eventPivot.eventTypeColumn)} · 数值列：${escapeHtml(t.eventPivot.amountColumn || "无")}</span>
+              </div>
+              ${t.eventPivot.valueMappings
+                .map((m, mIdx) => {
+                  const needsKey = m.action === "custom_metric_sum" || m.action === "custom_metric_count";
+                  const optsHtml = pivotActionOptions
+                    .map(([val, lbl]) => `<option value="${val}" ${m.action === val ? "selected" : ""}>${lbl}</option>`)
+                    .join("");
+                  return `
+                    <div class="pivot-val-row">
+                      <span><strong>${escapeHtml(m.value)}</strong> <span class="metric-sub">(${m.count || ""}条样本)</span></span>
+                      <select class="text-input multi-pivot-action" data-uid="${escapeHtml(t.uid)}" data-midx="${mIdx}">${optsHtml}</select>
+                      ${
+                        needsKey
+                          ? `<input type="text" class="text-input multi-pivot-cmkey" data-uid="${escapeHtml(t.uid)}" data-midx="${mIdx}" value="${escapeHtml(m.customMetricKey || "")}" placeholder="自定义指标名" />`
+                          : '<span class="metric-sub">—</span>'
+                      }
+                    </div>`;
+                })
+                .join("")}
+            </div>`
+          : "";
+
+      const selectedCmList = Array.isArray(t.customMetricColumns) ? t.customMetricColumns : [];
+      const customMetricsPickerHtml =
+        t.role === "fact" && t.showCustomMetrics && (t.candidateNumericColumns || []).length > 0
+          ? `<div class="custom-metrics-picker">
+              <div class="metric-sub" style="margin-bottom:6px;">勾选你关心的任意数字列作为<strong>自定义核心指标</strong>（最多 6 个，将展示在看板、趋势抽屉与自定义预警中）：</div>
+              ${(t.candidateNumericColumns || [])
+                .map((col) => {
+                  const chosen = selectedCmList.find((x) => x.columnName === col.columnName);
+                  return `
+                    <div class="custom-metric-opt-row">
+                      <label class="checkbox-inline" style="margin:0;">
+                        <input type="checkbox" class="multi-cm-check" data-uid="${escapeHtml(t.uid)}" data-col="${escapeHtml(col.columnName)}" ${chosen ? "checked" : ""} />
+                        <span>${escapeHtml(col.columnName)} <span class="metric-sub">(例: ${escapeHtml(col.sampleValue)})</span></span>
+                      </label>
+                      <select class="text-input multi-cm-agg" data-uid="${escapeHtml(t.uid)}" data-col="${escapeHtml(col.columnName)}" ${chosen ? "" : "disabled"}>
+                        <option value="sum" ${(chosen?.aggregation || "sum") === "sum" ? "selected" : ""}>按周求和</option>
+                        <option value="avg" ${chosen?.aggregation === "avg" ? "selected" : ""}>按周均值</option>
+                        <option value="max" ${chosen?.aggregation === "max" ? "selected" : ""}>按周最大</option>
+                      </select>
+                      <input type="text" class="text-input multi-cm-unit" data-uid="${escapeHtml(t.uid)}" data-col="${escapeHtml(col.columnName)}" value="${escapeHtml(chosen?.unit || "")}" placeholder="单位(可选)" ${chosen ? "" : "disabled"} />
+                    </div>`;
+                })
+                .join("")}
+            </div>`
+          : "";
+
       return `
       <div class="multi-table-card" data-uid="${escapeHtml(t.uid)}">
         <div class="multi-table-card-head">
@@ -1569,6 +1791,20 @@ function renderMultiTablesList() {
             <span class="metric-sub">${t.rowCount} 行 · ${t.headers.length} 列</span>
           </div>
           <div class="panel-btn-group">
+            ${
+              t.role === "fact" && (t.candidateNumericColumns || []).length > 0
+                ? `<button type="button" class="btn btn-outline btn-sm multi-toggle-cm-btn" data-uid="${escapeHtml(t.uid)}">
+                    📊 自定义指标${selectedCmList.length > 0 ? ` (${selectedCmList.length})` : ""}
+                   </button>`
+                : ""
+            }
+            ${
+              t.role === "fact" && t.eventPivot
+                ? `<button type="button" class="btn btn-outline btn-sm multi-toggle-pivot-btn" data-uid="${escapeHtml(t.uid)}">
+                    🧾 ${t.eventPivot.enabled ? "流水算账已开" : "流水算账"}
+                   </button>`
+                : ""
+            }
             ${
               t.headers.length > 0
                 ? `<button type="button" class="btn btn-outline btn-sm multi-toggle-map-btn" data-uid="${escapeHtml(t.uid)}">
@@ -1586,6 +1822,7 @@ function renderMultiTablesList() {
         ${
           t.headers.length > 0
             ? `
+        ${pivotBannerHtml}
         <div class="multi-table-controls">
           <div class="rule-field">
             <label class="form-label">表角色</label>
@@ -1618,6 +1855,8 @@ function renderMultiTablesList() {
         </div>
         ${t.joinKeyWarning ? `<div class="secondary-risk-pill" style="margin-bottom:6px;">⚠️ ${escapeHtml(t.joinKeyWarning)}</div>` : ""}
         <div class="multi-mapped-tags">${mappedTags || '<span class="metric-sub">将按上方主键列关联</span>'}</div>
+        ${eventPivotHtml}
+        ${customMetricsPickerHtml}
         ${customMappingHtml}
         `
             : ""
@@ -1654,6 +1893,123 @@ function renderMultiTablesList() {
         target.showMapping = !target.showMapping;
         renderMultiTablesList();
       }
+    });
+  });
+
+  container.querySelectorAll(".multi-toggle-cm-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = state.multiTables.find((item) => item.uid === btn.dataset.uid);
+      if (target) {
+        target.showCustomMetrics = !target.showCustomMetrics;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-toggle-pivot-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = state.multiTables.find((item) => item.uid === btn.dataset.uid);
+      if (target) {
+        target.showEventPivot = !target.showEventPivot;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-enable-pivot-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = state.multiTables.find((item) => item.uid === btn.dataset.uid);
+      if (target && target.eventPivot) {
+        target.eventPivot.enabled = true;
+        target.showEventPivot = true;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-pivot-enabled").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === chk.dataset.uid);
+      if (target && target.eventPivot) {
+        target.eventPivot.enabled = chk.checked;
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-pivot-action").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      const idx = Number(sel.dataset.midx);
+      if (target?.eventPivot?.valueMappings?.[idx]) {
+        target.eventPivot.valueMappings[idx].action = sel.value;
+        if (
+          (sel.value === "custom_metric_sum" || sel.value === "custom_metric_count") &&
+          !target.eventPivot.valueMappings[idx].customMetricKey
+        ) {
+          target.eventPivot.valueMappings[idx].customMetricKey =
+            target.eventPivot.valueMappings[idx].value;
+        }
+        renderMultiTablesList();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-pivot-cmkey").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const target = state.multiTables.find((item) => item.uid === inp.dataset.uid);
+      const idx = Number(inp.dataset.midx);
+      if (target?.eventPivot?.valueMappings?.[idx]) {
+        target.eventPivot.valueMappings[idx].customMetricKey = inp.value.trim();
+      }
+    });
+  });
+
+  container.querySelectorAll(".multi-cm-check").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === chk.dataset.uid);
+      const colName = chk.dataset.col;
+      if (!target || !colName) return;
+      target.customMetricColumns = Array.isArray(target.customMetricColumns)
+        ? target.customMetricColumns
+        : [];
+      if (chk.checked) {
+        if (target.customMetricColumns.length >= 6) {
+          chk.checked = false;
+          showToast("每张表最多选择 6 个自定义核心指标", "error");
+          return;
+        }
+        if (!target.customMetricColumns.some((x) => x.columnName === colName)) {
+          target.customMetricColumns.push({
+            columnName: colName,
+            key: colName,
+            label: colName,
+            unit: "",
+            aggregation: "sum",
+          });
+        }
+      } else {
+        target.customMetricColumns = target.customMetricColumns.filter(
+          (x) => x.columnName !== colName
+        );
+      }
+      renderMultiTablesList();
+    });
+  });
+
+  container.querySelectorAll(".multi-cm-agg").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const target = state.multiTables.find((item) => item.uid === sel.dataset.uid);
+      const item = target?.customMetricColumns?.find((x) => x.columnName === sel.dataset.col);
+      if (item) item.aggregation = sel.value;
+    });
+  });
+
+  container.querySelectorAll(".multi-cm-unit").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const target = state.multiTables.find((item) => item.uid === inp.dataset.uid);
+      const item = target?.customMetricColumns?.find((x) => x.columnName === inp.dataset.col);
+      if (item) item.unit = inp.value.trim();
     });
   });
 
@@ -1744,6 +2100,10 @@ function renderMultiTablesList() {
         target.defaultPeriod = info.suggestedDefaultPeriod || "";
         target.joinKeyWarning = info.joinKeyWarning || "";
         target.detectedMapping = info.detectedMapping || {};
+        target.candidateNumericColumns = info.candidateNumericColumns || [];
+        target.suggestedEventPivot = info.suggestedEventPivot || null;
+        target.eventPivot = buildDefaultEventPivotState(info.suggestedEventPivot);
+        target.customMetricColumns = [];
         target.editingText = false;
         renderMultiTablesList();
         showToast(`已解析「${target.tableName}」（${info.rowCount} 行）`, "success");
@@ -1771,6 +2131,11 @@ function buildMultiTablePayload() {
       defaultPeriod: t.role === "fact" && !t.periodColumn && t.defaultPeriod ? t.defaultPeriod : undefined,
       columnMapping:
         t.customMapping && Object.keys(t.customMapping).length > 0 ? t.customMapping : undefined,
+      customMetricColumns:
+        t.role === "fact" && Array.isArray(t.customMetricColumns) && t.customMetricColumns.length > 0
+          ? t.customMetricColumns
+          : undefined,
+      eventPivot: t.role === "fact" && t.eventPivot?.enabled ? t.eventPivot : undefined,
       aggregateDuplicates: true,
     })),
     joinStrategy: joinInput ? joinInput.value : "fact_left",
@@ -1995,7 +2360,141 @@ function openRulesModal() {
     document.getElementById("rulePotentialOutcome").value = r.potentialOutcomeThreshold;
   }
   renderSegmentPoliciesList();
+  renderCustomAlertsSection();
   document.getElementById("rulesModal").classList.remove("hidden");
+}
+
+function getAvailableAlertMetricOptions() {
+  const d = getDomain();
+  const base = [
+    { key: "usage", label: `${d.usageLabel} (内置)` },
+    { key: "outcome", label: `${d.outcomeLabel} (内置)` },
+    { key: "submitted", label: `${d.submittedLabel} (内置)` },
+    { key: "failed", label: `${d.failedLabel} (内置)` },
+    { key: "succeeded", label: `${d.succeededLabel} (内置)` },
+    { key: "adopted", label: `${d.adoptedLabel} (内置)` },
+    { key: "failure_rate", label: "失败率 % (内置)" },
+    { key: "adoption_rate", label: `${d.adoptionRateLabel} % (内置)` },
+  ];
+  const customs = (state.dashboard?.customMetrics || []).map((m) => ({
+    key: m.key,
+    label: `📊 ${m.label}${m.unit ? ` (${m.unit})` : ""} [自定义]`,
+  }));
+  return [...customs, ...base];
+}
+
+function renderCustomAlertsSection() {
+  const listBox = document.getElementById("customAlertsList");
+  const sel1 = document.getElementById("caMetric1");
+  const sel2 = document.getElementById("caMetric2");
+  if (!listBox || !sel1 || !sel2) return;
+
+  const metricOpts = getAvailableAlertMetricOptions();
+  sel1.innerHTML = metricOpts
+    .map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`)
+    .join("");
+  sel2.innerHTML =
+    '<option value="">（无第二条件）</option>' +
+    metricOpts
+      .map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`)
+      .join("");
+
+  const rules = state.dashboard?.customAlertRules || [];
+  if (rules.length === 0) {
+    listBox.innerHTML = '<div class="metric-sub">暂无自定义预警条件，可在下方像搭积木一样添加“如果……就报警”规则</div>';
+    return;
+  }
+
+  const opText = (op) =>
+    ({
+      ">": ">",
+      ">=": "≥",
+      "<": "<",
+      "<=": "≤",
+      "==": "=",
+      delta_up_pct: "周环比上涨 ≥",
+      delta_down_pct: "周环比下跌 ≥",
+    }[op] || op);
+
+  listBox.innerHTML = rules
+    .map((r) => {
+      const condDesc = (r.conditions || [])
+        .map(
+          (c) =>
+            `${c.metricKey} ${opText(c.operator)} ${c.value}${
+              c.operator === "delta_up_pct" || c.operator === "delta_down_pct" ? "%" : ""
+            }`
+        )
+        .join(" 且 ");
+      return `
+        <div class="segment-policy-item">
+          <span><strong>🎯 ${escapeHtml(r.name)}</strong>：<code>${escapeHtml(condDesc)}</code>${
+            r.actionNote ? ` <span class="metric-sub">· ${escapeHtml(r.actionNote)}</span>` : ""
+          }</span>
+          <button type="button" class="btn btn-danger-ghost del-ca-btn" data-id="${r.id}">删除</button>
+        </div>`;
+    })
+    .join("");
+
+  listBox.querySelectorAll(".del-ca-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.id);
+      if (!id) return;
+      try {
+        const resp = await fetch(`/api/custom-alerts/${id}`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "删除自定义预警失败");
+        showToast(data.message, "success");
+        await fetchDashboard();
+        renderCustomAlertsSection();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+}
+
+async function addCustomAlertRuleFromModal() {
+  const name = document.getElementById("caNameInput").value.trim();
+  const actionNote = document.getElementById("caActionInput").value.trim();
+  const m1 = document.getElementById("caMetric1").value;
+  const op1 = document.getElementById("caOp1").value;
+  const v1Raw = document.getElementById("caVal1").value.trim();
+  if (!name) {
+    showToast("请填写自定义预警规则名称", "error");
+    return;
+  }
+  if (!m1 || v1Raw === "") {
+    showToast("请填写条件 1 的指标与阈值", "error");
+    return;
+  }
+  const conditions = [{ metricKey: m1, operator: op1, value: Number(v1Raw) }];
+
+  const m2 = document.getElementById("caMetric2").value;
+  const op2 = document.getElementById("caOp2").value;
+  const v2Raw = document.getElementById("caVal2").value.trim();
+  if (m2 && v2Raw !== "") {
+    conditions.push({ metricKey: m2, operator: op2, value: Number(v2Raw) });
+  }
+
+  try {
+    const resp = await fetch("/api/custom-alerts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, actionNote, conditions }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "新增自定义预警失败");
+    document.getElementById("caNameInput").value = "";
+    document.getElementById("caActionInput").value = "";
+    document.getElementById("caVal1").value = "";
+    document.getElementById("caVal2").value = "";
+    showToast(data.message, "success");
+    await fetchDashboard();
+    renderCustomAlertsSection();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 function renderSegmentPoliciesList() {
@@ -2333,6 +2832,7 @@ function initEvents() {
   document.getElementById("rulesSaveBtn").addEventListener("click", () => void saveRuleThresholds());
   document.getElementById("rulesResetBtn").addEventListener("click", () => void resetRulesToDefault());
   document.getElementById("segSaveBtn").addEventListener("click", () => void saveSegmentPolicyFromModal());
+  document.getElementById("caAddBtn").addEventListener("click", () => void addCustomAlertRuleFromModal());
   document.getElementById("rulesModal").addEventListener("click", (e) => {
     if (e.target.id === "rulesModal") closeRulesModal();
   });

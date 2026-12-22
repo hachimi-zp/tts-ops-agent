@@ -357,6 +357,15 @@ function compactEntity(e: EntityEvaluation) {
     churn_risk_signal: e.churn_risk_signal,
     risk_tags: e.risk_tags,
     secondary_risk_notes: e.secondary_risk_notes,
+    ...(Object.keys(e.custom_metrics || {}).length > 0
+      ? {
+          custom_metrics: e.custom_metrics,
+          custom_metric_delta_pct: e.custom_metric_delta_pct,
+        }
+      : {}),
+    ...(e.custom_alert_hits && e.custom_alert_hits.length > 0
+      ? { custom_alert_hits: e.custom_alert_hits }
+      : {}),
     memory_rules: e.active_memory_rules.map((r) => ({
       rule_type: r.rule_type,
       valid_until: r.valid_until,
@@ -427,6 +436,7 @@ export function executeOpsTool(
         highRiskWastedUsage: wastedUsage,
         wasteRatioPct:
           totalUsage > 0 ? Number(((wastedUsage / totalUsage) * 100).toFixed(1)) : 0,
+        customAlertHitCount: evaluations.filter((e) => e.custom_alert_hits.length > 0).length,
         summaryCounts: counts,
       };
     }

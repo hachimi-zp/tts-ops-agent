@@ -11,7 +11,85 @@ export interface UsageRow {
   failed: number;
   succeeded: number;
   adopted: number;
+  custom_metrics_json?: string;
   created_at?: string;
+}
+
+export type MetricAggregation = "sum" | "avg" | "max";
+
+export interface CustomMetricDefinition {
+  key: string;
+  label: string;
+  unit: string;
+  aggregation: MetricAggregation;
+  showInTable?: boolean;
+}
+
+export interface CustomMetricColumnConfig {
+  columnName: string;
+  key?: string;
+  label?: string;
+  unit?: string;
+  aggregation?: MetricAggregation;
+}
+
+export type EventActionTarget =
+  | "ignore"
+  | "usage_and_submit"
+  | "rollback_and_fail"
+  | "submit_only"
+  | "success_only"
+  | "fail_only"
+  | "adopt_only"
+  | "outcome_only"
+  | "custom_metric_sum"
+  | "custom_metric_count";
+
+export interface EventValueMapping {
+  value: string;
+  action: EventActionTarget;
+  customMetricKey?: string;
+  customMetricUnit?: string;
+}
+
+export interface EventPivotConfig {
+  enabled: boolean;
+  eventTypeColumn: string;
+  amountColumn?: string;
+  valueMappings: EventValueMapping[];
+}
+
+export type CustomRuleOperator =
+  | ">"
+  | "<"
+  | ">="
+  | "<="
+  | "=="
+  | "delta_up_pct"
+  | "delta_down_pct";
+
+export interface CustomRuleCondition {
+  metricKey: string;
+  operator: CustomRuleOperator;
+  value: number;
+}
+
+export interface CustomAlertRule {
+  id: number;
+  name: string;
+  severity: "critical" | "warning" | "info";
+  conditions: CustomRuleCondition[];
+  actionNote: string;
+  isActive: boolean;
+  createdAt?: string;
+}
+
+export interface CustomAlertHit {
+  ruleId: number;
+  name: string;
+  severity: "critical" | "warning" | "info";
+  summary: string;
+  actionNote: string;
 }
 
 export type TaskStatus = "pending" | "running" | "completed" | "failed";
@@ -61,7 +139,8 @@ export type RiskTag =
   | "资源空耗-首次预警"
   | "硬失败预警"
   | "低采纳Badcase"
-  | "环比突变预警";
+  | "环比突变预警"
+  | "自定义规则预警";
 
 export type DomainPresetId = "general_ai_api" | "aigc_media" | "enterprise_saas" | "custom";
 
@@ -134,6 +213,9 @@ export interface EntityEvaluation {
   active_memory_rule: MemoryRuleRow | null;
   active_memory_rules: MemoryRuleRow[];
   recommended_action: string;
+  custom_metrics: Record<string, number>;
+  custom_metric_delta_pct: Record<string, number | null>;
+  custom_alert_hits: CustomAlertHit[];
   history: Array<{
     period: string;
     usage: number;
@@ -142,6 +224,7 @@ export interface EntityEvaluation {
     failed: number;
     succeeded: number;
     adopted: number;
+    custom_metrics?: Record<string, number>;
   }>;
 }
 

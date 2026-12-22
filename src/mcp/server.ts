@@ -6,6 +6,10 @@ import { getDb } from "../db/index.js";
 import { evaluateEntities } from "../rules/healthClassifier.js";
 import { getDomainProfile } from "../rules/domainProfileService.js";
 import { getRuleThresholds, listSegmentPolicies } from "../rules/ruleConfigService.js";
+import {
+  getCustomMetricDefinitions,
+  listCustomAlertRules,
+} from "../rules/customMetricsService.js";
 import { MemoryService, addWeeksToLabel } from "../agent/memoryService.js";
 import { OPS_AGENT_TOOLS, executeOpsTool } from "../agent/tools.js";
 import { buildOfflineHealthReport, buildOfflineOwnerScripts } from "../llm/client.js";
@@ -127,6 +131,8 @@ function loadLiveEvaluationContext(targetPeriod?: string) {
     .all() as unknown as MemoryRuleRow[];
   const thresholds = getRuleThresholds();
   const segmentPolicies = listSegmentPolicies();
+  const customMetrics = getCustomMetricDefinitions();
+  const customAlertRules = listCustomAlertRules(true);
   const domain = getDomainProfile();
   const { periodLabel, evaluations } = evaluateEntities(
     usageRows,
@@ -134,9 +140,19 @@ function loadLiveEvaluationContext(targetPeriod?: string) {
     targetPeriod,
     thresholds,
     domain,
-    segmentPolicies
+    segmentPolicies,
+    customAlertRules
   );
-  return { periodLabel, evaluations, thresholds, segmentPolicies, memoryRules, domain };
+  return {
+    periodLabel,
+    evaluations,
+    thresholds,
+    segmentPolicies,
+    customMetrics,
+    customAlertRules,
+    memoryRules,
+    domain,
+  };
 }
 
 function executeMcpTool(
@@ -159,7 +175,14 @@ function executeMcpTool(
       domain: ctx.domain,
     });
     if (name === "get_rule_thresholds") {
-      return { payload: { ...res, segmentPolicies: ctx.segmentPolicies } };
+      return {
+        payload: {
+          ...res,
+          segmentPolicies: ctx.segmentPolicies,
+          customMetrics: ctx.customMetrics,
+          customAlertRules: ctx.customAlertRules,
+        },
+      };
     }
     return { payload: res };
   }

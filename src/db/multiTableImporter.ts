@@ -9,7 +9,29 @@ import {
   trimTrailingEmptyHeaders,
   type CanonicalField,
 } from "./csvImporter.js";
+import {
+  addValueToCustomBucket,
+  collectEventPivotMetricDefs,
+  finalizeCustomBuckets,
+  inspectTableSemantics,
+  mergeCustomBucketMaps,
+  parseMetricNumber,
+  type CandidateNumericColumn,
+  type CustomMetricBucket,
+  type SuggestedEventPivot,
+} from "./eventPivot.js";
 import { inferPeriodFromFileName, normalizePeriodLabel } from "../rules/weekUtils.js";
+import {
+  clearCustomMetricDefinitions,
+  MAX_CUSTOM_METRICS,
+  saveCustomMetricDefinitions,
+} from "../rules/customMetricsService.js";
+import type {
+  CustomMetricColumnConfig,
+  CustomMetricDefinition,
+  EventPivotConfig,
+  EventValueMapping,
+} from "../types.js";
 
 export type MultiTableRole = "auto" | "dimension" | "fact";
 export type MultiTableJoinStrategy = "fact_left" | "inner";
@@ -22,6 +44,8 @@ export interface MultiTableSourceInput {
   periodColumn?: string;
   defaultPeriod?: string;
   columnMapping?: Partial<Record<CanonicalField, string>>;
+  customMetricColumns?: CustomMetricColumnConfig[];
+  eventPivot?: EventPivotConfig;
   aggregateDuplicates?: boolean;
 }
 
@@ -41,6 +65,8 @@ export interface InspectedCsvTable {
   suggestedDefaultPeriod?: string;
   joinKeyWarning?: string;
   detectedMapping: Partial<Record<CanonicalField, string>>;
+  candidateNumericColumns: CandidateNumericColumn[];
+  suggestedEventPivot?: SuggestedEventPivot;
   sampleRows: Array<Record<string, string>>;
 }
 
@@ -56,6 +82,7 @@ export interface MergedUsageRecord {
   failed: number;
   succeeded: number;
   adopted: number;
+  custom_metrics?: Record<string, number>;
 }
 
 export interface MultiTableSummaryItem {
@@ -192,6 +219,7 @@ export function inspectCsvTableSchema(
   const suggestedRole: "dimension" | "fact" =
     colIdx.period >= 0 || Boolean(suggestedDefaultPeriod) ? "fact" : "dimension";
 
+  const semantics = inspectTableSemantics(headers, dataLines, colIdx);
   const sampleRows: Array<Record<string, string>> = [];
   for (let i = 1; i < Math.min(lines.length, 4); i++) {
     const cols = parseCsvLine(lines[i]);
@@ -212,8 +240,23 @@ export function inspectCsvTableSchema(
     suggestedDefaultPeriod,
     joinKeyWarning,
     detectedMapping,
+    candidateNumericColumns: semantics.candidateNumericColumns,
+    suggestedEventPivot: semantics.suggestedEventPivot,
     sampleRows,
   };
+}
+
+interface ResolvedCustomMetricSpec {
+  idx: number;
+  def: CustomMetricDefinition;
+}
+
+interface ResolvedEventPivotSpec {
+  eventColIdx: number;
+  amountColIdx: number;
+  mappingByVal: Map<string, EventValueMapping>;
+  hasFailAction: boolean;
+  metricDefs: CustomMetricDefinition[];
 }
 
 interface ParsedTableBundle {
@@ -225,6 +268,8 @@ interface ParsedTableBundle {
   bundleWarnings: string[];
   presentFields: Set<CanonicalField>;
   colIdx: Record<CanonicalField, number>;
+  customMetricSpecs: ResolvedCustomMetricSpec[];
+  eventPivotSpec: ResolvedEventPivotSpec | null;
   aggregateDuplicates: boolean;
   dataLines: string[];
 }
@@ -297,7 +342,62 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
     );
   }
 
-  const hasMetrics = NUMERIC_FIELDS.some((f) => colIdx[f] >= 0);
+  // 解析自定义指标列（每表最多取前 6 个）
+  const customMetricSpecs: ResolvedCustomMetricSpec[] = [];
+  if (Array.isArray(source.customMetricColumns)) {
+    for (const cfg of source.customMetricColumns) {
+      if (customMetricSpecs.length >= MAX_CUSTOM_METRICS) break;
+      const idx = findHeaderColumnIndex(headers, cfg.columnName);
+      if (idx === -1) continue;
+      const key = (cfg.key || cfg.label || headers[idx]).trim();
+      if (!key) continue;
+      customMetricSpecs.push({
+        idx,
+        def: {
+          key,
+          label: (cfg.label || key).trim(),
+          unit: (cfg.unit || "").trim(),
+          aggregation: cfg.aggregation || "sum",
+        },
+      });
+    }
+  }
+
+  // 解析原始流水自动算账配置（Event Pivot）
+  let eventPivotSpec: ResolvedEventPivotSpec | null = null;
+  if (source.eventPivot?.enabled) {
+    const eventColIdx = findHeaderColumnIndex(headers, source.eventPivot.eventTypeColumn);
+    if (eventColIdx === -1) {
+      throw new Error(
+        `表「${tableName}」启用了流水自动算账，但找不到事件/状态列「${source.eventPivot.eventTypeColumn}」。可用列：${headers.join(", ")}`
+      );
+    }
+    const amountColIdx = source.eventPivot.amountColumn
+      ? findHeaderColumnIndex(headers, source.eventPivot.amountColumn)
+      : colIdx.usage;
+    const mappingByVal = new Map<string, EventValueMapping>();
+    let hasFailAction = false;
+    for (const m of source.eventPivot.valueMappings || []) {
+      const k = m.value.trim().toLowerCase();
+      if (!k) continue;
+      mappingByVal.set(k, m);
+      if (m.action === "rollback_and_fail" || m.action === "fail_only") {
+        hasFailAction = true;
+      }
+    }
+    eventPivotSpec = {
+      eventColIdx,
+      amountColIdx,
+      mappingByVal,
+      hasFailAction,
+      metricDefs: collectEventPivotMetricDefs(source.eventPivot.valueMappings || []),
+    };
+  }
+
+  const hasMetrics =
+    NUMERIC_FIELDS.some((f) => colIdx[f] >= 0) ||
+    customMetricSpecs.length > 0 ||
+    Boolean(eventPivotSpec);
   let defaultPeriod: string | null = null;
   if (colIdx.period === -1) {
     if (source.defaultPeriod && source.defaultPeriod.trim()) {
@@ -330,6 +430,27 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
       presentFields.add(field);
     }
   }
+  if (eventPivotSpec) {
+    for (const m of eventPivotSpec.mappingByVal.values()) {
+      if (m.action === "usage_and_submit") {
+        presentFields.add("usage");
+        presentFields.add("submitted");
+      } else if (m.action === "rollback_and_fail") {
+        presentFields.add("usage");
+        presentFields.add("failed");
+      } else if (m.action === "submit_only") {
+        presentFields.add("submitted");
+      } else if (m.action === "success_only") {
+        presentFields.add("succeeded");
+      } else if (m.action === "fail_only") {
+        presentFields.add("failed");
+      } else if (m.action === "adopt_only") {
+        presentFields.add("adopted");
+      } else if (m.action === "outcome_only") {
+        presentFields.add("outcome");
+      }
+    }
+  }
 
   return {
     tableName,
@@ -340,6 +461,8 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
     bundleWarnings,
     presentFields,
     colIdx,
+    customMetricSpecs,
+    eventPivotSpec,
     aggregateDuplicates: source.aggregateDuplicates !== false,
     dataLines,
   };
@@ -360,17 +483,20 @@ interface FactAccumulator {
   owner?: string;
   segment?: string;
   usage: number;
+  rollbackDeduction: number;
   outcome: number;
   submitted: number;
   failed: number;
   succeeded: number;
   adopted: number;
+  customBuckets: Record<string, CustomMetricBucket>;
 }
 
 interface ComputedMultiTablePlan {
   preview: MultiTablePreviewResult;
   mergedRows: MergedUsageRecord[];
   dimensionMap: Map<string, DimensionRecord>;
+  customMetricDefinitions: CustomMetricDefinition[];
 }
 
 function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTablePlan {
@@ -435,7 +561,12 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
   // 2. 解析并合并所有事实表（先表内聚合，再跨表按存在字段合并，互不覆盖缺失列）
   let dateBucketedTotal = 0;
+  let eventPivotTotal = 0;
+  const collectedMetricDefs: CustomMetricDefinition[] = [];
   for (const b of bundles.filter((item) => item.role === "fact")) {
+    for (const cs of b.customMetricSpecs) collectedMetricDefs.push(cs.def);
+    if (b.eventPivotSpec) collectedMetricDefs.push(...b.eventPivotSpec.metricDefs);
+
     let parsedCount = 0;
     let skippedFactRows = 0;
     const skippedFactSamples: number[] = [];
@@ -466,23 +597,84 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
       const normId = rawId.toLowerCase();
       const key = `${normId}::${period}`;
-      const existing = localRows.get(key);
+      let target = localRows.get(key);
 
       const rowName = b.colIdx.name >= 0 ? cleanCell(cols[b.colIdx.name]) || undefined : undefined;
       const rowOwner = b.colIdx.owner >= 0 ? cleanCell(cols[b.colIdx.owner]) || undefined : undefined;
       const rowSegment = b.colIdx.segment >= 0 ? cleanCell(cols[b.colIdx.segment]) || undefined : undefined;
 
       const vals = {
-        usage: b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0,
-        outcome: b.colIdx.outcome >= 0 ? parseNonNegInt(cols[b.colIdx.outcome]) : 0,
-        submitted: b.colIdx.submitted >= 0 ? parseNonNegInt(cols[b.colIdx.submitted]) : 0,
-        failed: b.colIdx.failed >= 0 ? parseNonNegInt(cols[b.colIdx.failed]) : 0,
-        succeeded: b.colIdx.succeeded >= 0 ? parseNonNegInt(cols[b.colIdx.succeeded]) : 0,
-        adopted: b.colIdx.adopted >= 0 ? parseNonNegInt(cols[b.colIdx.adopted]) : 0,
+        usage: 0,
+        rollbackDeduction: 0,
+        outcome: 0,
+        submitted: 0,
+        failed: 0,
+        succeeded: 0,
+        adopted: 0,
       };
+      const rowCustomBuckets: Record<string, CustomMetricBucket> = {};
 
-      if (!existing) {
-        localRows.set(key, {
+      if (b.eventPivotSpec) {
+        eventPivotTotal++;
+        const evtVal = cleanCell(cols[b.eventPivotSpec.eventColIdx]).toLowerCase();
+        const mapped = b.eventPivotSpec.mappingByVal.get(evtVal);
+        const amt =
+          b.eventPivotSpec.amountColIdx >= 0 ? parseNonNegInt(cols[b.eventPivotSpec.amountColIdx]) : 0;
+        if (mapped) {
+          switch (mapped.action) {
+            case "usage_and_submit":
+              vals.usage = amt;
+              vals.submitted = 1;
+              break;
+            case "rollback_and_fail":
+              vals.failed = 1;
+              vals.rollbackDeduction = amt;
+              break;
+            case "submit_only":
+              vals.submitted = 1;
+              break;
+            case "success_only":
+              vals.succeeded = 1;
+              break;
+            case "fail_only":
+              vals.failed = 1;
+              break;
+            case "adopt_only":
+              vals.adopted = 1;
+              break;
+            case "outcome_only":
+              vals.outcome = amt;
+              break;
+            case "custom_metric_sum":
+              if (mapped.customMetricKey?.trim()) {
+                addValueToCustomBucket(rowCustomBuckets, mapped.customMetricKey.trim(), amt, "sum");
+              }
+              break;
+            case "custom_metric_count":
+              if (mapped.customMetricKey?.trim()) {
+                addValueToCustomBucket(rowCustomBuckets, mapped.customMetricKey.trim(), 1, "sum");
+              }
+              break;
+            case "ignore":
+              break;
+          }
+        }
+      } else {
+        vals.usage = b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0;
+        vals.outcome = b.colIdx.outcome >= 0 ? parseNonNegInt(cols[b.colIdx.outcome]) : 0;
+        vals.submitted = b.colIdx.submitted >= 0 ? parseNonNegInt(cols[b.colIdx.submitted]) : 0;
+        vals.failed = b.colIdx.failed >= 0 ? parseNonNegInt(cols[b.colIdx.failed]) : 0;
+        vals.succeeded = b.colIdx.succeeded >= 0 ? parseNonNegInt(cols[b.colIdx.succeeded]) : 0;
+        vals.adopted = b.colIdx.adopted >= 0 ? parseNonNegInt(cols[b.colIdx.adopted]) : 0;
+      }
+
+      for (const cs of b.customMetricSpecs) {
+        const val = parseMetricNumber(cols[cs.idx]);
+        addValueToCustomBucket(rowCustomBuckets, cs.def.key, val, cs.def.aggregation);
+      }
+
+      if (!target) {
+        target = {
           normId,
           canonicalId: rawId,
           period,
@@ -490,25 +682,30 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           owner: rowOwner,
           segment: rowSegment,
           ...vals,
-        });
-      } else if (b.aggregateDuplicates) {
-        if (rowName) existing.name = rowName;
-        if (rowOwner) existing.owner = rowOwner;
-        if (rowSegment) existing.segment = rowSegment;
+          customBuckets: rowCustomBuckets,
+        };
+        localRows.set(key, target);
+      } else if (b.aggregateDuplicates || Boolean(b.eventPivotSpec)) {
+        if (rowName) target.name = rowName;
+        if (rowOwner) target.owner = rowOwner;
+        if (rowSegment) target.segment = rowSegment;
         for (const nf of NUMERIC_FIELDS) {
           if (b.presentFields.has(nf)) {
-            existing[nf] += vals[nf];
+            target[nf] += vals[nf];
           }
         }
+        target.rollbackDeduction += vals.rollbackDeduction;
+        mergeCustomBucketMaps(target.customBuckets, rowCustomBuckets);
       } else {
         localRows.set(key, {
           normId,
           canonicalId: rawId,
           period,
-          name: rowName || existing.name,
-          owner: rowOwner || existing.owner,
-          segment: rowSegment || existing.segment,
+          name: rowName || target.name,
+          owner: rowOwner || target.owner,
+          segment: rowSegment || target.segment,
           ...vals,
+          customBuckets: rowCustomBuckets,
         });
       }
     }
@@ -517,20 +714,22 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     for (const [key, local] of localRows.entries()) {
       const globalRec = factMap.get(key);
       if (!globalRec) {
-        factMap.set(key, { ...local });
+        factMap.set(key, { ...local, customBuckets: { ...local.customBuckets } });
       } else {
         if (b.presentFields.has("name") && local.name) globalRec.name = local.name;
         if (b.presentFields.has("owner") && local.owner) globalRec.owner = local.owner;
         if (b.presentFields.has("segment") && local.segment) globalRec.segment = local.segment;
         for (const nf of NUMERIC_FIELDS) {
           if (b.presentFields.has(nf)) {
-            if (b.aggregateDuplicates) {
+            if (b.aggregateDuplicates || Boolean(b.eventPivotSpec)) {
               globalRec[nf] += local[nf];
             } else {
               globalRec[nf] = local[nf];
             }
           }
         }
+        globalRec.rollbackDeduction += local.rollbackDeduction;
+        mergeCustomBucketMaps(globalRec.customBuckets, local.customBuckets);
       }
     }
 
@@ -550,6 +749,9 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     });
   }
 
+  if (eventPivotTotal > 0) {
+    warnings.unshift(`已按流水事件列自动算账 ${eventPivotTotal} 条原始记录并汇总为周级指标`);
+  }
   if (dateBucketedTotal > 0) {
     warnings.unshift(`已自动将 ${dateBucketedTotal} 行自然日期归桶为标准 ISO 周次并按同周聚合`);
   }
@@ -594,6 +796,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     return {
       dimensionMap,
       mergedRows: [],
+      customMetricDefinitions: [],
       preview: {
         dimensionOnlyUpdate: true,
         joinStrategy,
@@ -647,7 +850,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     let adopted = fact.adopted;
 
     const hasExplicitFailedField = bundles.some(
-      (b) => b.role === "fact" && b.presentFields.has("failed")
+      (b) => b.role === "fact" && (b.presentFields.has("failed") || Boolean(b.eventPivotSpec?.hasFailAction))
     );
     if (submitted > 0 && !hasExplicitFailedField && succeeded > 0 && succeeded <= submitted) {
       failed = submitted - succeeded;
@@ -656,30 +859,41 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;
     } else if (submitted > 0 && failed > submitted) {
-      warnings.push(
-        `合并记录 (${finalId}/${fact.period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
-      );
+      if (warnings.length < 25) {
+        warnings.push(
+          `合并记录 (${finalId}/${fact.period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
+        );
+      }
       failed = submitted;
       succeeded = 0;
     } else if (submitted > 0 && failed + succeeded > submitted) {
       const corrected = failed + succeeded;
-      warnings.push(
-        `合并记录 (${finalId}/${fact.period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已修正发起数为 ${corrected}`
-      );
+      if (warnings.length < 25) {
+        warnings.push(
+          `合并记录 (${finalId}/${fact.period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已修正发起数为 ${corrected}`
+        );
+      }
       submitted = corrected;
     }
 
     if (succeeded > 0 && adopted > succeeded) {
-      warnings.push(
-        `合并记录 (${finalId}/${fact.period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
-      );
+      if (warnings.length < 25) {
+        warnings.push(
+          `合并记录 (${finalId}/${fact.period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
+        );
+      }
       adopted = succeeded;
     } else if (submitted > 0 && succeeded === 0 && adopted > 0) {
-      warnings.push(
-        `合并记录 (${finalId}/${fact.period}) 成功数为 0 但采纳/下载数为 ${adopted}，已修正为 0`
-      );
+      if (warnings.length < 25) {
+        warnings.push(
+          `合并记录 (${finalId}/${fact.period}) 成功数为 0 但采纳/下载数为 ${adopted}，已修正为 0`
+        );
+      }
       adopted = 0;
     }
+
+    const netUsage = Math.max(0, fact.usage - fact.rollbackDeduction);
+    const customMetrics = finalizeCustomBuckets(fact.customBuckets);
 
     mergedRows.push({
       id: finalId,
@@ -687,12 +901,13 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       owner: finalOwner,
       segment: finalSegment,
       period: fact.period,
-      usage: fact.usage,
+      usage: netUsage,
       outcome: fact.outcome,
       submitted,
       failed,
       succeeded,
       adopted,
+      ...(Object.keys(customMetrics).length > 0 ? { custom_metrics: customMetrics } : {}),
     });
   }
 
@@ -727,6 +942,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   return {
     dimensionMap,
     mergedRows,
+    customMetricDefinitions: collectedMetricDefs,
     preview: {
       dimensionOnlyUpdate: false,
       joinStrategy,
@@ -816,9 +1032,9 @@ export function importMultiTables(
     INSERT INTO usage_metrics_weekly (
       id, name, owner, segment, period,
       usage, outcome,
-      submitted, failed, succeeded, adopted
+      submitted, failed, succeeded, adopted, custom_metrics_json
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id, period) DO UPDATE SET
       name = excluded.name,
       owner = excluded.owner,
@@ -828,7 +1044,8 @@ export function importMultiTables(
       submitted = excluded.submitted,
       failed = excluded.failed,
       succeeded = excluded.succeeded,
-      adopted = excluded.adopted
+      adopted = excluded.adopted,
+      custom_metrics_json = excluded.custom_metrics_json
   `);
 
   db.exec("BEGIN TRANSACTION;");
@@ -848,13 +1065,23 @@ export function importMultiTables(
         r.submitted,
         r.failed,
         r.succeeded,
-        r.adopted
+        r.adopted,
+        JSON.stringify(r.custom_metrics || {})
       );
     }
     db.exec("COMMIT;");
   } catch (err) {
     db.exec("ROLLBACK;");
     throw err;
+  }
+
+  if (plan.customMetricDefinitions.length > 0) {
+    saveCustomMetricDefinitions(
+      plan.customMetricDefinitions,
+      mode === "replace" ? "replace" : "merge"
+    );
+  } else if (mode === "replace") {
+    clearCustomMetricDefinitions();
   }
 
   return {

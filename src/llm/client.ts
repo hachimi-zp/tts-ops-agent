@@ -678,6 +678,18 @@ export function buildOfflineHealthReport(
     );
   }
 
+  const customAlertList = evaluations.filter((e) => e.custom_alert_hits.length > 0);
+  if (customAlertList.length > 0) {
+    lines.push("", `### 🎯 自定义业务预警命中清单（共 ${customAlertList.length} 个）`);
+    lines.push(`| ${domain.entityLabel}名 | ${domain.idLabel} | ${domain.ownerLabel} | 命中规则与指标明细 | 建议动作 |`);
+    lines.push("| :--- | :--- | :--- | :--- | :--- |");
+    for (const c of customAlertList.slice(0, 30)) {
+      const hitDesc = c.custom_alert_hits.map((h) => `【${h.name}】${h.summary}`).join("；");
+      const hitAct = c.custom_alert_hits.map((h) => h.actionNote).join("；");
+      lines.push(`| ${c.name} | \`${c.id}\` | ${c.owner} | ${hitDesc} | ${hitAct} |`);
+    }
+  }
+
   lines.push("", `### 🟢 健康高产${domain.entityLabel}汇总`);
   lines.push(
     `- 共 **${healthyList.length}** 个（${healthyList
@@ -716,7 +728,8 @@ export function buildOfflineOwnerScripts(
       e.raw_tier === "建议关停" ||
       e.raw_tier === "空耗预警" ||
       e.raw_tier === "高失败预警" ||
-      e.raw_tier === "低采纳预警"
+      e.raw_tier === "低采纳预警" ||
+      e.custom_alert_hits.length > 0
   );
 
   const lines: string[] = [

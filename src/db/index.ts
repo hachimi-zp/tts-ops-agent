@@ -168,6 +168,7 @@ export function initSchema(db: DatabaseSync): void {
       failed INTEGER NOT NULL DEFAULT 0,
       succeeded INTEGER NOT NULL DEFAULT 0,
       adopted INTEGER NOT NULL DEFAULT 0,
+      custom_metrics_json TEXT NOT NULL DEFAULT '{}',
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       UNIQUE(id, period)
     );
@@ -234,15 +235,33 @@ export function initSchema(db: DatabaseSync): void {
       pending_action_json TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS custom_metric_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      config_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_alert_rules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'warning',
+      rule_json TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateLegacyUsageTable(db);
   migrateLegacyMemoryTable(db);
 
-  // 平滑迁移：为已有 usage_metrics_weekly 补齐 segment 列
+  // 平滑迁移：为已有 usage_metrics_weekly 补齐 segment 与 custom_metrics_json 列
   const usageCols = getColumnNames(db, "usage_metrics_weekly");
   if (!usageCols.has("segment")) {
     db.exec("ALTER TABLE usage_metrics_weekly ADD COLUMN segment TEXT NOT NULL DEFAULT 'Standard';");
+  }
+  if (!usageCols.has("custom_metrics_json")) {
+    db.exec("ALTER TABLE usage_metrics_weekly ADD COLUMN custom_metrics_json TEXT NOT NULL DEFAULT '{}';");
   }
 
   db.exec(`
