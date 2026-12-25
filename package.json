@@ -1,8 +1,8 @@
 {
-  "name": "tts-ops-agent",
+  "name": "funnelpilot",
   "version": "0.9.2",
   "license": "MIT",
-  "description": "通用 AI 产品全链路漏斗监测与成本治理 Agent（数据可信对账/缺失值与增量保护/批次撤回 + 隐私脱敏/一键备份 + 自定义指标预警 + 流水自动算账 + 多表/XLSX导入 + MCP Server）",
+  "description": "FunnelPilot — AI API / AIGC / SaaS 全链路漏斗监测与成本治理 Agent（数据可信对账/缺失值与增量保护/批次撤回 + 隐私脱敏/一键备份 + 自定义指标预警 + 流水自动算账 + 多表/XLSX导入 + MCP Server）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",

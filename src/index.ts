@@ -21,7 +21,7 @@ import type { InspectionResult } from "./types.js";
 
 async function runManualInspection(targetPeriod?: string): Promise<void> {
   console.log("============================================================");
-  console.log("🚀 AI Ops Agent - 全链路漏斗与成本治理手动巡检");
+  console.log("🚀 FunnelPilot - 全链路漏斗与成本治理手动巡检");
   console.log("============================================================\n");
 
   const router = new OpsRouter();

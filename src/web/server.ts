@@ -1152,7 +1152,7 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       const addr = server.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : port;
       console.log("============================================================");
-      console.log(`🌐 AI Ops Agent 本地可视化控制台已启动！`);
+      console.log(`🌐 FunnelPilot 本地可视化控制台已启动！`);
       console.log(`👉 访问地址：http://localhost:${boundPort}`);
       console.log("============================================================");
       resolve();

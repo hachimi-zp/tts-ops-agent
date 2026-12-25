@@ -14,7 +14,7 @@ export const DOMAIN_PRESETS: Record<Exclude<DomainPresetId, "custom">, DomainPre
     profile: {
       presetId: "general_ai_api",
       presetName: "通用 AI API / LLM MaaS",
-      appTitle: "AI API 漏斗监测与算力成本治理控制台",
+      appTitle: "FunnelPilot · AI API 漏斗监测与成本治理控制台",
       appSubtitle: "Router / Worker 解耦 · Tool Calling 按需查库 · 失败 & 低采纳 Badcase 雷达 · 跨周期记忆复测",
       entityLabel: "客户",
       idLabel: "ID",
@@ -37,7 +37,7 @@ export const DOMAIN_PRESETS: Record<Exclude<DomainPresetId, "custom">, DomainPre
     profile: {
       presetId: "aigc_media",
       presetName: "AIGC 内容生成（视频/语音/图像）",
-      appTitle: "AIGC 生成漏斗监测与算力治理控制台",
+      appTitle: "FunnelPilot · AIGC 生成漏斗监测与算力治理控制台",
       appSubtitle: "生成失败 & 未下载 Badcase 雷达 · 算力空耗止血 · 本地 CSV 导入 · 飞书双向闭环",
       entityLabel: "客户",
       idLabel: "客户 ID",
@@ -60,7 +60,7 @@ export const DOMAIN_PRESETS: Record<Exclude<DomainPresetId, "custom">, DomainPre
     profile: {
       presetId: "enterprise_saas",
       presetName: "企业级 SaaS / Agent 平台",
-      appTitle: "SaaS & Agent 租户健康度与配额治理控制台",
+      appTitle: "FunnelPilot · SaaS & Agent 租户健康度与配额治理控制台",
       appSubtitle: "租户全链路漏斗监测 · 配额空耗防误杀 · CSM 干预复测 · 飞书卡片双向联动",
       entityLabel: "租户",
       idLabel: "租户 ID",

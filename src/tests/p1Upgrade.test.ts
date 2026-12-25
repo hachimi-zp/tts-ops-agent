@@ -372,7 +372,7 @@ async function runP1UpgradeTests(): Promise<void> {
         1
       );
       assert.equal(initResp.result.protocolVersion, "2024-11-05");
-      assert.equal(initResp.result.serverInfo.name, "ai-ops-agent");
+      assert.equal(initResp.result.serverInfo.name, "funnelpilot");
 
       // 2. notifications/initialized (无响应)
       await sendRpc({ jsonrpc: "2.0", method: "notifications/initialized" });

@@ -46,8 +46,8 @@ interface McpToolDefinition {
 
 const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = {
-  name: "ai-ops-agent",
-  version: "0.8.0",
+  name: "funnelpilot",
+  version: "0.9.2",
 };
 
 const MCP_WRITE_TOOLS: McpToolDefinition[] = [
