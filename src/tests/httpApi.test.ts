@@ -289,8 +289,67 @@ async function runHttpApiTests(): Promise<void> {
     assert.equal(delCaResp.status, 200);
     console.log("   ✅ Step 6 通过！\n");
 
+    // 2.6 v0.9.1 隐私脱敏开关 + 备份导出/恢复 + 重置前自动备份 HTTP 端到端验证
+    console.log("▶️  [Step 7] 验证 v0.9.1 接口：/api/privacy、/api/backup/* 与重置前自动快照...");
+    const getPrivResp = await fetch(`${baseUrl}/api/privacy`);
+    assert.equal(getPrivResp.status, 200);
+    const getPrivJson = (await getPrivResp.json()) as any;
+    assert.equal(getPrivJson.privacySettings.maskLlmEnabled, true);
+
+    const putPrivResp = await fetch(`${baseUrl}/api/privacy`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ maskLlmEnabled: false, autoBackupBeforeReset: true }),
+    });
+    assert.equal(putPrivResp.status, 200);
+    assert.equal(((await putPrivResp.json()) as any).privacySettings.maskLlmEnabled, false);
+
+    // 导出完整备份
+    const exportResp = await fetch(`${baseUrl}/api/backup/export`);
+    assert.equal(exportResp.status, 200);
+    assert.ok(String(exportResp.headers.get("content-disposition") || "").includes("ops_agent_backup_"));
+    const exportedSnap = (await exportResp.json()) as any;
+    assert.equal(exportedSnap.format, "ai-ops-agent-backup");
+
+    // 触发重置演示数据，验证自动留存重置前快照
+    const resetResp = await fetch(`${baseUrl}/api/reset-seed`, { method: "POST" });
+    assert.equal(resetResp.status, 200);
+    const resetJson = (await resetResp.json()) as any;
+    assert.ok(resetJson.autoBackup?.fileName?.startsWith("auto_before_reset_"), "重置前应自动留存本地快照");
+
+    const listLocalResp = await fetch(`${baseUrl}/api/backup/local`);
+    assert.equal(listLocalResp.status, 200);
+    const listLocalJson = (await listLocalResp.json()) as any;
+    assert.ok(listLocalJson.backups.length >= 1, "本地快照列表应非空");
+
+    // 恢复导出快照，验证自定义数据 E900 完整回归
+    const restoreResp = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot: exportedSnap }),
+    });
+    assert.equal(restoreResp.status, 200);
+    const restoreJson = (await restoreResp.json()) as any;
+    assert.equal(restoreJson.ok, true);
+
+    const afterRestoreDash = (await (await fetch(`${baseUrl}/api/dashboard`)).json()) as any;
+    assert.ok(
+      afterRestoreDash.evaluations.some((e: any) => e.id === "E900"),
+      "从备份恢复后原自定义主体 E900 应完整找回"
+    );
+
+    // 一键从本地自动快照恢复
+    const restoreLocalResp = await fetch(`${baseUrl}/api/backup/local/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName: resetJson.autoBackup.fileName }),
+    });
+    assert.equal(restoreLocalResp.status, 200);
+    assert.equal(((await restoreLocalResp.json()) as any).ok, true);
+    console.log("   ✅ Step 7 通过！\n");
+
     console.log("================================================================");
-    console.log("🎉 v0.7–v0.9 端到端 HTTP 集成测试全部 100% 通过！");
+    console.log("🎉 v0.7–v0.9.1 端到端 HTTP 集成测试全部 100% 通过！");
     console.log("================================================================");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

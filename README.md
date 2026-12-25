@@ -1,10 +1,10 @@
-# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.9.0`）
+# 通用 AI 产品全链路漏斗监测与成本治理 Agent（`v0.9.1`）
 
 [![CI](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-brightgreen.svg)](https://nodejs.org/)
 
-> 一个面向 **任意行业商业化运营与客户健康诊断** 的本地开箱即用 Agent 项目。采用 **自定义核心指标 & 无公式条件预警 + 原始流水表自动算账（替代 Excel 透视表）+ 零依赖大体积多 Sheet `.xlsx` & GBK CSV 多表关联导入 + 实体趋势诊断抽屉 + 周环比突变与客群分层阈值 + 跨周期业务记忆闭环 + 多轮读写统一 Tool Calling + 内置标准 MCP Server** 架构。
+> 一个面向 **任意行业商业化运营与客户健康诊断** 的本地开箱即用 Agent 项目。采用 **大模型隐私自动可逆脱敏 + 一键本地备份/恢复 & 防手滑自动快照 + 自定义核心指标 & 无公式条件预警 + 原始流水表自动算账（替代 Excel 透视表）+ 零依赖多 Sheet `.xlsx` & GBK CSV 多表关联导入 + 跨周期业务记忆闭环 + 多轮读写统一 Tool Calling + 内置标准 MCP Server** 架构。
 
 ---
 

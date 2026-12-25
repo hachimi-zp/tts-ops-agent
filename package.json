@@ -1,8 +1,8 @@
 {
   "name": "tts-ops-agent",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "MIT",
-  "description": "通用 AI 产品全链路漏斗监测与成本治理 Agent（自定义指标与条件预警 + 原始流水自动算账 + 多表/XLSX/GBK/模板导入 + 多轮读写 Tool Calling + MCP Server）",
+  "description": "通用 AI 产品全链路漏斗监测与成本治理 Agent（隐私自动脱敏 + 一键备份恢复 + 自定义指标预警 + 原始流水自动算账 + 多表/XLSX导入 + MCP Server）",
   "type": "module",
   "scripts": {
     "start": "tsx src/index.ts web",
@@ -21,7 +21,8 @@
     "test:http": "tsx src/tests/httpApi.test.ts",
     "test:p1": "tsx src/tests/p1Upgrade.test.ts",
     "test:v09": "tsx src/tests/universalMetrics.test.ts",
-    "test:all": "npm run typecheck && npm run test:memory && npm run test:funnel && npm run test:reliability && npm run test:v04 && npm run test:generalization && npm run test:multitable && npm run test:p1 && npm run test:v09 && npm run test:http",
+    "test:safety": "tsx src/tests/safetyBackup.test.ts",
+    "test:all": "npm run typecheck && npm run test:memory && npm run test:funnel && npm run test:reliability && npm run test:v04 && npm run test:generalization && npm run test:multitable && npm run test:p1 && npm run test:v09 && npm run test:safety && npm run test:http",
     "daemon": "tsx src/index.ts daemon",
     "watchdog:test": "tsx src/index.ts watchdog-test",
     "typecheck": "tsc --noEmit"

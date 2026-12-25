@@ -24,6 +24,7 @@
         <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
         <button class="btn btn-outline" id="domainConfigBtn" type="button">🌐 业务场景</button>
         <button class="btn btn-outline" id="rulesConfigBtn" type="button">🎛️ 规则阈值</button>
+        <button class="btn btn-outline btn-shield-on" id="privacyBackupBtn" type="button">🛡️ 脱敏已开 · 备份</button>
         <button class="btn btn-outline" id="resetSeedBtn" type="button">🔄 重置演示数据</button>
         <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
         <button class="btn btn-feishu" id="feishuPushBtn" type="button">📨 推送到飞书</button>
@@ -594,6 +595,77 @@
       <div class="modal-footer">
         <button class="btn btn-outline" id="feishuSaveBtn" type="button">保存配置</button>
         <button class="btn btn-feishu" id="feishuConfirmPushBtn" type="button">立即推送异常摘要卡片</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Privacy Shield & Local Backup Modal -->
+  <div class="modal-backdrop hidden" id="privacyBackupModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>🛡️ 隐私脱敏保护 &amp; 一键数据备份</h3>
+        <button class="modal-close" id="privacyBackupModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="safety-section">
+          <div class="safety-section-title">1. 发给外部大模型前的自动隐私脱敏</div>
+          <p class="form-hint" style="margin-top:4px;">
+            开启后，数据发给外部大模型写周报或问答前，会自动把<strong>真实客户名、负责人、邮箱、手机号</strong>替换成「实体#001 / 负责人#01」；大模型写好返回后，会在你本机自动还原为真实名称，既防泄密又不影响直接复制发群。
+          </p>
+          <div class="safety-toggles">
+            <label class="safety-toggle-card">
+              <input type="checkbox" id="privMaskLlm" checked />
+              <div>
+                <strong>开启大模型自动脱敏（推荐开启）</strong>
+                <span>隐藏客户名、项目名与负责人姓名，外部大模型全程看不到你的真实业务名单。</span>
+              </div>
+            </label>
+            <label class="safety-toggle-card">
+              <input type="checkbox" id="privMaskPii" checked />
+              <div>
+                <strong>同时隐藏备注与对话中的邮箱和手机号</strong>
+                <span>自动拦截备注、聊天记录里不小心提到的邮箱地址与 11 位手机号。</span>
+              </div>
+            </label>
+            <label class="safety-toggle-card">
+              <input type="checkbox" id="privAutoBackup" checked />
+              <div>
+                <strong>重置数据前自动存一份本地“后悔药”</strong>
+                <span>每次点击「重置演示数据」或导入覆盖恢复前，自动在本机备份一份，手滑也能秒找回。</span>
+              </div>
+            </label>
+          </div>
+          <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+            <button class="btn btn-primary btn-sm" id="privacySaveBtn" type="button">保存安全设置</button>
+          </div>
+        </div>
+
+        <div class="safety-section" style="margin-top:14px;">
+          <div class="safety-section-title">2. 一键数据备份与恢复（换电脑 / 防误删）</div>
+          <p class="form-hint" style="margin-top:4px;">
+            把当前全部业务数据、客户宽限备注、自定义阈值、预警规则和导入模板一次性打包下载；需要还原时上传该文件即可。
+          </p>
+          <div class="backup-actions-bar">
+            <button class="btn btn-primary" id="backupDownloadBtn" type="button">💾 一键下载完整备份 (.json)</button>
+            <div class="backup-upload-group">
+              <input type="file" id="backupRestoreFileInput" accept=".json,application/json" class="text-input" />
+              <button class="btn btn-outline" id="backupRestoreBtn" type="button">♻️ 从备份文件恢复</button>
+            </div>
+          </div>
+
+          <div class="local-backups-wrap">
+            <div class="local-backups-head">
+              <strong>🕒 最近自动保存的本地快照（最多保留 5 份）</strong>
+              <button class="btn btn-outline btn-sm" id="refreshLocalBackupsBtn" type="button">刷新列表</button>
+            </div>
+            <div id="localBackupsList" class="local-backups-list">
+              <div class="empty-state" style="padding:12px;">暂无自动快照（每次重置或恢复前会自动生成）</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="privacyBackupDoneBtn" type="button">关闭</button>
       </div>
     </div>
   </div>

@@ -250,6 +250,12 @@ export function initSchema(db: DatabaseSync): void {
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS privacy_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      config_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateLegacyUsageTable(db);

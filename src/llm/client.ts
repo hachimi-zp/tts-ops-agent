@@ -11,6 +11,12 @@ import {
 import type { ChatTurnMessage, PendingAgentAction } from "../agent/sessionService.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
 import { DEFAULT_RULE_THRESHOLDS } from "../rules/ruleConfigService.js";
+import {
+  createPrivacyMaskerForEvaluations,
+  getPrivacySettings,
+  PrivacyMasker,
+  type PrivacySettings,
+} from "./privacyMasker.js";
 import type {
   DomainProfile,
   EffectiveTier,
@@ -83,15 +89,26 @@ export async function extractRouterIntentWithLlm(
   userMessage: string,
   knownEntities: Array<{ id: string; name: string; owner: string }>,
   currentPeriod: string,
-  domain: DomainProfile = DEFAULT_DOMAIN_PROFILE
+  domain: DomainProfile = DEFAULT_DOMAIN_PROFILE,
+  options?: { privacySettings?: PrivacySettings; chatCreator?: ChatCompletionCreator }
 ): Promise<ExtractedMemoryIntent | null> {
-  if (!hasValidApiKey()) {
+  if (!options?.chatCreator && !hasValidApiKey()) {
     return null;
   }
 
   try {
-    const client = createOpenAiClient(15_000);
-    const resp = await client.chat.completions.create({
+    const masker = new PrivacyMasker(
+      knownEntities,
+      [],
+      options?.privacySettings ?? getPrivacySettings()
+    );
+    const maskedCatalog = masker.maskObject(knownEntities.slice(0, 200));
+    const maskedMessage = masker.maskText(userMessage);
+    const createCompletion: ChatCompletionCreator =
+      options?.chatCreator ??
+      ((params, reqOpts) => createOpenAiClient(15_000).chat.completions.create(params, reqOpts));
+
+    const resp = await createCompletion({
       model: config.model,
       temperature: 0,
       response_format: { type: "json_object" },
@@ -101,7 +118,7 @@ export async function extractRouterIntentWithLlm(
           content: `你是「${domain.appTitle}」的 Router 意图理解模块。请从用户输入中识别意图，并严格返回 JSON 对象，不要输出任何额外说明。
 当前最新统计周期为：${currentPeriod}。
 已知${domain.entityLabel}目录如下（最多列出前 200 条）：
-${JSON.stringify(knownEntities.slice(0, 200))}
+${JSON.stringify(maskedCatalog)}
 
 可选 intent：
 - "add_memory": 用户想给某个${domain.entityLabel}添加宽限期/豁免规则，或者记录 Badcase/流失干预后的复测观察。提取 target_id（从目录匹配的唯一 ID）、target_name、reason（简洁准确的备注或排查原因）、grace_weeks（整数周数，默认 2）或 valid_until（形如 YYYY-Www 或 YYYY-MM-DD）、以及 rule_type（如果是排查 Badcase/发教程/修复接口/留存挽回后的复测观察填 "intervention_watch"，否则填 "grace_period"）。
@@ -114,7 +131,7 @@ ${JSON.stringify(knownEntities.slice(0, 200))}
         },
         {
           role: "user",
-          content: userMessage,
+          content: maskedMessage,
         },
       ],
     });
@@ -125,10 +142,12 @@ ${JSON.stringify(knownEntities.slice(0, 200))}
       ak_id?: string;
       customer_name?: string;
     };
+    const rawTargetName = raw.target_name || raw.customer_name;
     return {
       ...raw,
       target_id: raw.target_id || raw.ak_id,
-      target_name: raw.target_name || raw.customer_name,
+      target_name: rawTargetName ? masker.unmaskText(rawTargetName) : undefined,
+      reason: raw.reason ? masker.unmaskText(raw.reason) : undefined,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -162,6 +181,7 @@ export async function runUnifiedAgentTurnWithLlm(
     sessionHistory?: ChatTurnMessage[];
     maxToolRounds?: number;
     chatCreator?: ChatCompletionCreator;
+    privacySettings?: PrivacySettings;
   }
 ): Promise<ToolAgentAnswerResult | null> {
   if (!options?.chatCreator && !hasValidApiKey()) {
@@ -174,6 +194,11 @@ export async function runUnifiedAgentTurnWithLlm(
   const maxRounds = options?.maxToolRounds ?? 4;
   const toolTrace: ToolCallTrace[] = [];
   let capturedPendingAction: PendingAgentAction | undefined;
+  const masker = createPrivacyMaskerForEvaluations(
+    evaluations,
+    memoryRules,
+    options?.privacySettings
+  );
 
   try {
     const createCompletion: ChatCompletionCreator =
@@ -186,7 +211,7 @@ export async function runUnifiedAgentTurnWithLlm(
       .slice(-12)
       .map((m) => ({
         role: m.role,
-        content: m.content,
+        content: masker.maskText(m.content),
       }));
 
     const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
@@ -202,7 +227,7 @@ export async function runUnifiedAgentTurnWithLlm(
       ...historyMsgs,
       {
         role: "user",
-        content: question,
+        content: masker.maskText(question),
       },
     ];
 
@@ -228,7 +253,11 @@ export async function runUnifiedAgentTurnWithLlm(
       if (!toolCalls || toolCalls.length === 0) {
         const finalText = assistantMsg.content?.trim();
         return finalText
-          ? { answer: finalText, toolTrace, pendingAction: capturedPendingAction }
+          ? {
+              answer: masker.unmaskText(finalText),
+              toolTrace,
+              pendingAction: capturedPendingAction,
+            }
           : null;
       }
 
@@ -247,11 +276,12 @@ export async function runUnifiedAgentTurnWithLlm(
           parsedArgs = {};
         }
 
-        toolTrace.push({ name: tc.function.name, args: parsedArgs });
+        const cleanArgs = masker.unmaskObject(parsedArgs);
+        toolTrace.push({ name: tc.function.name, args: cleanArgs });
 
         let toolResult: Record<string, unknown>;
         if (writeToolNames.has(tc.function.name)) {
-          const proposed = buildWriteProposalFromTool(tc.function.name, parsedArgs, {
+          const proposed = buildWriteProposalFromTool(tc.function.name, cleanArgs, {
             periodLabel,
             evaluations,
             thresholds,
@@ -263,7 +293,7 @@ export async function runUnifiedAgentTurnWithLlm(
           }
           toolResult = proposed.toolResponse;
         } else {
-          toolResult = executeOpsTool(tc.function.name, parsedArgs, {
+          toolResult = executeOpsTool(tc.function.name, cleanArgs, {
             periodLabel,
             evaluations,
             thresholds,
@@ -275,7 +305,7 @@ export async function runUnifiedAgentTurnWithLlm(
         messages.push({
           role: "tool",
           tool_call_id: tc.id,
-          content: JSON.stringify(toolResult),
+          content: JSON.stringify(masker.maskObject(toolResult)),
         });
       }
     }
@@ -302,6 +332,7 @@ export async function answerOpsQuestionWithLlm(
     domain?: DomainProfile;
     maxToolRounds?: number;
     chatCreator?: ChatCompletionCreator;
+    privacySettings?: PrivacySettings;
   }
 ): Promise<ToolAgentAnswerResult | null> {
   if (!options?.chatCreator && !hasValidApiKey()) {
@@ -313,6 +344,11 @@ export async function answerOpsQuestionWithLlm(
   const domain = options?.domain ?? DEFAULT_DOMAIN_PROFILE;
   const maxRounds = options?.maxToolRounds ?? 4;
   const toolTrace: ToolCallTrace[] = [];
+  const masker = createPrivacyMaskerForEvaluations(
+    evaluations,
+    memoryRules,
+    options?.privacySettings
+  );
 
   try {
     const createCompletion: ChatCompletionCreator =
@@ -329,7 +365,7 @@ export async function answerOpsQuestionWithLlm(
       },
       {
         role: "user",
-        content: question,
+        content: masker.maskText(question),
       },
     ];
 
@@ -348,7 +384,7 @@ export async function answerOpsQuestionWithLlm(
       const toolCalls = assistantMsg.tool_calls;
       if (!toolCalls || toolCalls.length === 0) {
         const finalText = assistantMsg.content?.trim();
-        return finalText ? { answer: finalText, toolTrace } : null;
+        return finalText ? { answer: masker.unmaskText(finalText), toolTrace } : null;
       }
 
       messages.push({
@@ -366,8 +402,9 @@ export async function answerOpsQuestionWithLlm(
           parsedArgs = {};
         }
 
-        toolTrace.push({ name: tc.function.name, args: parsedArgs });
-        const toolResult = executeOpsTool(tc.function.name, parsedArgs, {
+        const cleanArgs = masker.unmaskObject(parsedArgs);
+        toolTrace.push({ name: tc.function.name, args: cleanArgs });
+        const toolResult = executeOpsTool(tc.function.name, cleanArgs, {
           periodLabel,
           evaluations,
           thresholds,
@@ -378,7 +415,7 @@ export async function answerOpsQuestionWithLlm(
         messages.push({
           role: "tool",
           tool_call_id: tc.id,
-          content: JSON.stringify(toolResult),
+          content: JSON.stringify(masker.maskObject(toolResult)),
         });
       }
     }
@@ -409,12 +446,18 @@ function fmtWan(n: number): string {
 export async function generateInspectionReports(
   periodLabel: string,
   evaluations: EntityEvaluation[],
-  options?: { signal?: AbortSignal; thresholds?: RuleThresholds; domain?: DomainProfile }
+  options?: {
+    signal?: AbortSignal;
+    thresholds?: RuleThresholds;
+    domain?: DomainProfile;
+    privacySettings?: PrivacySettings;
+    chatCreator?: ChatCompletionCreator;
+  }
 ): Promise<GeneratedReports> {
   const thresholds = options?.thresholds ?? DEFAULT_RULE_THRESHOLDS;
   const domain = options?.domain ?? DEFAULT_DOMAIN_PROFILE;
 
-  if (!hasValidApiKey()) {
+  if (!options?.chatCreator && !hasValidApiKey()) {
     console.log(
       "ℹ️  [LLM] 未在 .env 中检测到有效 API_KEY，已自动使用本地离线引擎生成演示报告（配置 .env 后将自动调用真实大模型）。"
     );
@@ -426,20 +469,28 @@ export async function generateInspectionReports(
     };
   }
 
-  const client = createOpenAiClient(30_000);
-  const payloadForLlm = buildLeanInspectionPromptPayload(
+  const masker = createPrivacyMaskerForEvaluations(evaluations, [], options?.privacySettings);
+  const rawPayload = buildLeanInspectionPromptPayload(
     periodLabel,
     evaluations,
     thresholds,
     domain
   );
+  const payloadForLlm = masker.maskObject(rawPayload);
 
-  console.log(`🤖 [LLM] 正在调用大模型 (${config.model}) 生成周期报告与${domain.ownerLabel}沟通话术...`);
+  const createCompletion: ChatCompletionCreator =
+    options?.chatCreator ??
+    ((params, reqOpts) => createOpenAiClient(30_000).chat.completions.create(params, reqOpts));
+
+  const maskNote = masker.isActive() ? "（🛡️ 隐私脱敏保护已启用）" : "（未开启脱敏）";
+  console.log(
+    `🤖 [LLM] 正在调用大模型 (${config.model}) 生成周期报告与${domain.ownerLabel}沟通话术${maskNote}...`
+  );
 
   try {
     const requestOptions = options?.signal ? { signal: options.signal } : undefined;
     const [reportResp, scriptResp] = await Promise.all([
-      client.chat.completions.create(
+      createCompletion(
         {
           model: config.model,
           temperature: 0.3,
@@ -447,7 +498,7 @@ export async function generateInspectionReports(
             {
               role: "system",
               content:
-                `你是一名资深的商业化产品运营与成本治理专家。请严格基于提供的 JSON 巡检数据，使用 domain 中定义的行业术语（主体：${domain.entityLabel}，负责人：${domain.ownerLabel}，消耗：${domain.usageLabel}/${domain.usageUnit}，产出：${domain.outcomeLabel}/${domain.outcomeUnit}，漏斗：${domain.submittedLabel}→${domain.failedLabel}/${domain.succeededLabel}→${domain.adoptedLabel}），用清晰的中文 Markdown 撰写《${domain.presetName} 全链路健康度与漏斗巡检周报》。必须包含：1) 核心总览指标；2) 分级明细清单（命中 grace_period 归入「宽限期观察」，命中 intervention_watch 归入「干预复测观察」，不能遗漏 secondary_risk_notes 并发风险）；3) 本期重点治理与 Badcase 排查动作建议。不得编造未出现在数据中的名称或数字。`,
+                `你是一名资深的商业化产品运营与成本治理专家。请严格基于提供的 JSON 巡检数据，使用 domain 中定义的行业术语（主体：${domain.entityLabel}，负责人：${domain.ownerLabel}，消耗：${domain.usageLabel}/${domain.usageUnit}，产出：${domain.outcomeLabel}/${domain.outcomeUnit}，漏斗：${domain.submittedLabel}→${domain.failedLabel}/${domain.succeededLabel}→${domain.adoptedLabel}），用清晰的中文 Markdown 撰写《${domain.presetName} 全链路健康度与漏斗巡检周报》。必须包含：1) 核心总览指标；2) 分级明细清单（命中 grace_period 归入「宽限期观察」，命中 intervention_watch 归入「干预复测观察」，不能遗漏 secondary_risk_notes 并发风险）；3) 本期重点治理与 Badcase 排查动作建议。不得编造未出现在数据中的名称或数字，请原样保留输入中的实体名称与负责人代号。`,
             },
             {
               role: "user",
@@ -461,7 +512,7 @@ export async function generateInspectionReports(
         },
         requestOptions
       ),
-      client.chat.completions.create(
+      createCompletion(
         {
           model: config.model,
           temperature: 0.4,
@@ -469,7 +520,7 @@ export async function generateInspectionReports(
             {
               role: "system",
               content:
-                `你是一名商业化运营负责人。请仅针对数据中的异常${domain.entityLabel}（raw_tier 为「建议关停」「空耗预警」「高失败预警」「低采纳预警」，含处于宽限期观察或干预复测观察中的主体），按 \`owner\`（${domain.ownerLabel}）分组生成《${domain.ownerLabel} 异常排查与挽留沟通话术》。每位${domain.ownerLabel}下方先用表格列出：${domain.entityLabel}名、${domain.idLabel}、核心异常指标、建议动作（命中 memory_rules 必须注明规则类型与原因，存在 secondary_risk_notes 需一并提醒），再给出可直接复制发送的飞书/微信专业沟通话术。`,
+                `你是一名商业化运营负责人。请仅针对数据中的异常${domain.entityLabel}（raw_tier 为「建议关停」「空耗预警」「高失败预警」「低采纳预警」，含处于宽限期观察或干预复测观察中的主体），按 \`owner\`（${domain.ownerLabel}）分组生成《${domain.ownerLabel} 异常排查与挽留沟通话术》。每位${domain.ownerLabel}下方先用表格列出：${domain.entityLabel}名、${domain.idLabel}、核心异常指标、建议动作（命中 memory_rules 必须注明规则类型与原因，存在 secondary_risk_notes 需一并提醒），再给出可直接复制发送的飞书/微信专业沟通话术。请原样保留输入中的实体名称与负责人代号。`,
             },
             {
               role: "user",
@@ -485,12 +536,15 @@ export async function generateInspectionReports(
       ),
     ]);
 
-    const healthReportMarkdown =
-      reportResp.choices[0]?.message?.content?.trim() ||
-      buildOfflineHealthReport(periodLabel, evaluations, thresholds, domain);
-    const ownerScriptsMarkdown =
-      scriptResp.choices[0]?.message?.content?.trim() ||
-      buildOfflineOwnerScripts(periodLabel, evaluations, domain);
+    const rawHealthReport = reportResp.choices[0]?.message?.content?.trim();
+    const rawOwnerScripts = scriptResp.choices[0]?.message?.content?.trim();
+
+    const healthReportMarkdown = rawHealthReport
+      ? masker.unmaskText(rawHealthReport)
+      : buildOfflineHealthReport(periodLabel, evaluations, thresholds, domain);
+    const ownerScriptsMarkdown = rawOwnerScripts
+      ? masker.unmaskText(rawOwnerScripts)
+      : buildOfflineOwnerScripts(periodLabel, evaluations, domain);
 
     return {
       llmMode: "live",

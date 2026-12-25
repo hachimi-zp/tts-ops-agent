@@ -51,6 +51,18 @@ import {
   pushToFeishuWebhook,
 } from "../integrations/feishu.js";
 import { hasValidApiKey } from "../llm/client.js";
+import {
+  getPrivacySettings,
+  updatePrivacySettings,
+  type PrivacySettings,
+} from "../llm/privacyMasker.js";
+import {
+  createLocalAutoBackup,
+  exportBackupSnapshot,
+  listLocalAutoBackups,
+  restoreBackupSnapshot,
+  restoreLocalAutoBackup,
+} from "../db/backupService.js";
 import type {
   CustomMetricColumnConfig,
   CustomMetricDefinition,
@@ -300,6 +312,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const memories = router.memory.listRules({ referencePeriod: periodLabel });
   const latestInspection = getLatestCompletedInspection();
   const ownerScriptCards = buildOwnerScriptCards(periodLabel, evaluations, domainProfile);
+  const privacySettings = getPrivacySettings();
+  const localBackups = listLocalAutoBackups();
 
   return {
     periodLabel,
@@ -309,6 +323,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
     segmentPolicies,
     customMetrics,
     customAlertRules,
+    privacySettings,
+    localBackups,
     kpi: {
       totalEntities: evaluations.length,
       totalUsage,
@@ -775,14 +791,108 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         return;
       }
 
-      if (method === "POST" && pathname === "/api/reset-seed") {
-        const stats = seedDatabase(true);
+      if (method === "GET" && pathname === "/api/privacy") {
+        sendJson(res, 200, {
+          ok: true,
+          privacySettings: getPrivacySettings(),
+        });
+        return;
+      }
+
+      if (method === "PUT" && pathname === "/api/privacy") {
+        const raw = await readRequestBody(req);
+        const body = raw ? (JSON.parse(raw) as Partial<PrivacySettings>) : {};
+        const saved = updatePrivacySettings(body);
+        sendJson(res, 200, {
+          ok: true,
+          privacySettings: saved,
+          message: saved.maskLlmEnabled
+            ? "隐私脱敏保护已开启：发给外部大模型前会自动隐藏真实客户名/负责人/联系方式，返回后本机自动还原。"
+            : "已关闭大模型自动脱敏（如需保护敏感客户名称，建议随时重新开启）。",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/backup/export") {
+        const snapshot = exportBackupSnapshot("manual_export");
+        const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+        const fileName = `ops_agent_backup_${stamp}.json`;
+        const jsonBody = JSON.stringify(snapshot, null, 2);
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${fileName}"`,
+          "Cache-Control": "no-store",
+        });
+        res.end(jsonBody);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/backup/restore") {
+        const raw = await readRequestBody(req, 40 * 1024 * 1024);
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const snapshotPayload =
+          parsed && typeof parsed === "object" && "snapshot" in parsed ? parsed.snapshot : parsed;
+        const safetyBackup = createLocalAutoBackup("before_restore");
+        const stats = restoreBackupSnapshot(snapshotPayload);
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
-          ...stats,
+          stats,
+          safetyBackup,
+          localBackups: listLocalAutoBackups(),
           ack,
-          message: `已重置为内置演示数据集（${stats.entities} 个主体，${stats.rows} 条记录），并触发重新巡检`,
+          message: `数据恢复成功！已还原 ${stats.usageRows} 条指标记录、${stats.memoryRules} 条跨周期记忆与 ${stats.importTemplates} 套导入模板（恢复前已自动备份为 ${safetyBackup.fileName}）。`,
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/backup/local") {
+        sendJson(res, 200, {
+          ok: true,
+          backups: listLocalAutoBackups(),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/backup/local/restore") {
+        const raw = await readRequestBody(req);
+        const body = raw ? (JSON.parse(raw) as { fileName?: string }) : {};
+        const fileName = String(body.fileName || "").trim();
+        if (!fileName) {
+          sendJson(res, 400, { ok: false, error: "请选择要恢复的本地快照文件" });
+          return;
+        }
+        const stats = restoreLocalAutoBackup(fileName);
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          fileName,
+          stats,
+          localBackups: listLocalAutoBackups(),
+          ack,
+          message: `已从本地快照 ${fileName} 成功恢复（${stats.usageRows} 条指标记录、${stats.memoryRules} 条记忆），并触发重新巡检。`,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/reset-seed") {
+        const privacy = getPrivacySettings();
+        let autoBackup = null;
+        if (privacy.autoBackupBeforeReset) {
+          autoBackup = createLocalAutoBackup("before_reset");
+        }
+        const stats = seedDatabase(true);
+        const ack = router.dispatchWeeklyInspection("manual");
+        const backupHint = autoBackup
+          ? `（已自动留存重置前快照 ${autoBackup.fileName}，随时可在「脱敏与备份」里一键找回）`
+          : "";
+        sendJson(res, 200, {
+          ok: true,
+          ...stats,
+          autoBackup,
+          localBackups: listLocalAutoBackups(),
+          ack,
+          message: `已重置为内置演示数据集（${stats.entities} 个主体，${stats.rows} 条记录）${backupHint}`,
         });
         return;
       }

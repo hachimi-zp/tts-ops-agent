@@ -261,6 +261,8 @@ function renderDashboard(data) {
       ? `LLM 在线：${data.system.model}`
       : `本地演示引擎 (${data.system.model})`;
 
+  updatePrivacyHeaderButton(data.privacySettings);
+
   const kpi = data.kpi;
   document.getElementById("kpiTotalUsage").textContent = `${fmtWan(kpi.totalUsage)} ${d.usageUnit}`;
   document.getElementById("kpiTotalEntities").textContent =
@@ -2754,6 +2756,205 @@ function renderFeishuQuickActionSimulator(cardPayload) {
   });
 }
 
+// --- Privacy Shield & Local Backup Modal ---
+function updatePrivacyHeaderButton(settings) {
+  const btn = document.getElementById("privacyBackupBtn");
+  if (!btn) return;
+  const enabled = settings ? settings.maskLlmEnabled !== false : true;
+  btn.textContent = enabled ? "🛡️ 脱敏已开 · 备份" : "⚠️ 脱敏已关 · 备份";
+  btn.classList.toggle("btn-shield-on", enabled);
+  btn.classList.toggle("btn-shield-off", !enabled);
+}
+
+function fmtBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(2)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+function renderLocalBackupsList(backups) {
+  const box = document.getElementById("localBackupsList");
+  if (!box) return;
+  const list = Array.isArray(backups) ? backups : [];
+  if (list.length === 0) {
+    box.innerHTML =
+      '<div class="empty-state" style="padding:12px;">暂无自动快照（每次重置演示数据或从文件恢复前，系统会自动帮你存一份）</div>';
+    return;
+  }
+
+  box.innerHTML = list
+    .map(
+      (b) => `
+      <div class="local-backup-item">
+        <div class="local-backup-meta">
+          <code>${escapeHtml(b.fileName)}</code>
+          <span class="metric-sub">保存时间：${escapeHtml(fmtTime(b.updatedAt))} · 大小：${escapeHtml(fmtBytes(b.sizeBytes))}</span>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm restore-local-backup-btn" data-file="${escapeHtml(b.fileName)}">
+          ♻️ 恢复此快照
+        </button>
+      </div>`
+    )
+    .join("");
+
+  box.querySelectorAll(".restore-local-backup-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const fileName = btn.dataset.file;
+      if (fileName) void restoreFromLocalBackup(fileName);
+    });
+  });
+}
+
+async function refreshLocalBackups() {
+  try {
+    const resp = await fetch("/api/backup/local");
+    const data = await resp.json();
+    if (resp.ok && data.ok) {
+      renderLocalBackupsList(data.backups);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function openPrivacyBackupModal() {
+  const settings = state.dashboard?.privacySettings || {
+    maskLlmEnabled: true,
+    maskEmailsAndPhones: true,
+    autoBackupBeforeReset: true,
+  };
+  document.getElementById("privMaskLlm").checked = settings.maskLlmEnabled !== false;
+  document.getElementById("privMaskPii").checked = settings.maskEmailsAndPhones !== false;
+  document.getElementById("privAutoBackup").checked = settings.autoBackupBeforeReset !== false;
+  document.getElementById("backupRestoreFileInput").value = "";
+  renderLocalBackupsList(state.dashboard?.localBackups || []);
+  document.getElementById("privacyBackupModal").classList.remove("hidden");
+  void refreshLocalBackups();
+}
+
+function closePrivacyBackupModal() {
+  document.getElementById("privacyBackupModal").classList.add("hidden");
+}
+
+async function savePrivacySettingsFromModal() {
+  const btn = document.getElementById("privacySaveBtn");
+  btn.disabled = true;
+  try {
+    const payload = {
+      maskLlmEnabled: document.getElementById("privMaskLlm").checked,
+      maskEmailsAndPhones: document.getElementById("privMaskPii").checked,
+      autoBackupBeforeReset: document.getElementById("privAutoBackup").checked,
+    };
+    const resp = await fetch("/api/privacy", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || "保存隐私设置失败");
+    }
+    if (state.dashboard) {
+      state.dashboard.privacySettings = data.privacySettings;
+    }
+    updatePrivacyHeaderButton(data.privacySettings);
+    showToast(data.message || "安全设置已保存", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function downloadFullBackupFile() {
+  const link = document.createElement("a");
+  link.href = "/api/backup/export";
+  link.download = "";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  showToast("正在下载完整数据备份文件 (.json)...", "success");
+}
+
+async function restoreFromUploadedBackupFile() {
+  const input = document.getElementById("backupRestoreFileInput");
+  const file = input.files?.[0];
+  if (!file) {
+    showToast("请先选择一个本助手导出的 .json 备份文件", "error");
+    return;
+  }
+  const ok = window.confirm(
+    `确定从备份文件「${file.name}」恢复数据吗？\n\n放心：恢复前系统会自动把当前数据备份成一份本地快照，万一选错随时可以撤销。`
+  );
+  if (!ok) return;
+
+  const btn = document.getElementById("backupRestoreBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ 恢复中...";
+  try {
+    const text = await file.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error("所选文件不是合法的 JSON 格式");
+    }
+    const resp = await fetch("/api/backup/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ snapshot: parsed }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || "恢复备份失败");
+    }
+    renderLocalBackupsList(data.localBackups || []);
+    closePrivacyBackupModal();
+    appendChatMessage("agent", `♻️ [备份恢复] ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "备份数据已恢复，看板已刷新！");
+    } else {
+      await fetchDashboard();
+      showToast(data.message, "success");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "♻️ 从备份文件恢复";
+  }
+}
+
+async function restoreFromLocalBackup(fileName) {
+  const ok = window.confirm(
+    `确定一键恢复本地快照「${fileName}」吗？恢复后将自动重新巡检并刷新看板。`
+  );
+  if (!ok) return;
+
+  try {
+    const resp = await fetch("/api/backup/local/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileName }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || "恢复快照失败");
+    }
+    closePrivacyBackupModal();
+    appendChatMessage("agent", `♻️ [本地快照恢复] ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "本地快照已恢复，看板已刷新！");
+    } else {
+      await fetchDashboard();
+      showToast(data.message, "success");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
 // --- Init & Event Wiring ---
 function initEvents() {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -2916,6 +3117,18 @@ function initEvents() {
   document.getElementById("drawerCloseBtn").addEventListener("click", closeEntityDrawer);
   document.getElementById("entityDrawerBackdrop").addEventListener("click", (e) => {
     if (e.target.id === "entityDrawerBackdrop") closeEntityDrawer();
+  });
+
+  // Privacy Shield & Local Backup Modal Controls
+  document.getElementById("privacyBackupBtn").addEventListener("click", openPrivacyBackupModal);
+  document.getElementById("privacyBackupModalClose").addEventListener("click", closePrivacyBackupModal);
+  document.getElementById("privacyBackupDoneBtn").addEventListener("click", closePrivacyBackupModal);
+  document.getElementById("privacySaveBtn").addEventListener("click", () => void savePrivacySettingsFromModal());
+  document.getElementById("backupDownloadBtn").addEventListener("click", downloadFullBackupFile);
+  document.getElementById("backupRestoreBtn").addEventListener("click", () => void restoreFromUploadedBackupFile());
+  document.getElementById("refreshLocalBackupsBtn").addEventListener("click", () => void refreshLocalBackups());
+  document.getElementById("privacyBackupModal").addEventListener("click", (e) => {
+    if (e.target.id === "privacyBackupModal") closePrivacyBackupModal();
   });
 
   // Feishu Modal Controls

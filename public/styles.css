@@ -1472,6 +1472,148 @@ body {
 .toast-success { background: #065f46; }
 .toast-error { background: #991b1b; }
 
+/* Privacy Shield & Backup Modal */
+.btn-shield-on {
+  border-color: #10b981;
+  color: #047857;
+  background: #ecfdf5;
+}
+
+.btn-shield-on:hover {
+  background: #d1fae5;
+}
+
+.btn-shield-off {
+  border-color: #f59e0b;
+  color: #b45309;
+  background: #fffbeb;
+}
+
+.btn-shield-off:hover {
+  background: #fef3c7;
+}
+
+.safety-section {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #fcfdff;
+}
+
+.safety-section-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.safety-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.safety-toggle-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.safety-toggle-card input[type="checkbox"] {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: #059669;
+  cursor: pointer;
+}
+
+.safety-toggle-card strong {
+  display: block;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.safety-toggle-card span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.backup-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.backup-upload-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 260px;
+  justify-content: flex-end;
+}
+
+.backup-upload-group input[type="file"] {
+  max-width: 250px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.local-backups-wrap {
+  margin-top: 12px;
+  border-top: 1px dashed var(--border);
+  padding-top: 10px;
+}
+
+.local-backups-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.local-backups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.local-backup-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12.5px;
+}
+
+.local-backup-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.local-backup-meta code {
+  font-size: 12px;
+  color: #1e293b;
+  font-weight: 600;
+}
+
 @keyframes fadeInUp {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
