@@ -1614,6 +1614,98 @@ body {
   font-weight: 600;
 }
 
+/* Import Batch History, Reconciliation & Glossary */
+.batch-panel {
+  margin-top: 16px;
+}
+
+.reconcile-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #86efac;
+  background: #f0fdf4;
+  font-size: 12.5px;
+}
+
+.reconcile-card.reconcile-warn {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.reconcile-head {
+  font-weight: 700;
+  color: #166534;
+  margin-bottom: 6px;
+}
+
+.reconcile-card.reconcile-warn .reconcile-head {
+  color: #991b1b;
+}
+
+.reconcile-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.reconcile-pill {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.issue-locator-box {
+  margin-top: 10px;
+}
+
+.glossary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.glossary-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 13px;
+  background: #fcfdff;
+}
+
+.glossary-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.glossary-card-head strong {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.glossary-formula {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #eff6ff;
+  color: #1e40af;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  margin-bottom: 6px;
+}
+
+.glossary-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
 @keyframes fadeInUp {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }

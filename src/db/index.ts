@@ -256,6 +256,28 @@ export function initSchema(db: DatabaseSync): void {
       config_json TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS import_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id TEXT NOT NULL UNIQUE,
+      source_type TEXT NOT NULL,
+      source_names_json TEXT NOT NULL DEFAULT '[]',
+      mode TEXT NOT NULL DEFAULT 'upsert',
+      imported_rows INTEGER NOT NULL DEFAULT 0,
+      inserted_rows INTEGER NOT NULL DEFAULT 0,
+      updated_rows INTEGER NOT NULL DEFAULT 0,
+      skipped_rows INTEGER NOT NULL DEFAULT 0,
+      issue_count INTEGER NOT NULL DEFAULT 0,
+      protected_fields_json TEXT NOT NULL DEFAULT '[]',
+      reconciliation_json TEXT,
+      issues_json TEXT NOT NULL DEFAULT '[]',
+      rollback_snapshot_file TEXT,
+      rolled_back INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_import_batches_created
+      ON import_batches(created_at DESC);
   `);
 
   migrateLegacyUsageTable(db);

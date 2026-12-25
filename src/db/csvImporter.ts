@@ -1,4 +1,3 @@
-import { getDb } from "./index.js";
 import { inferPeriodFromFileName, normalizePeriodLabel } from "../rules/weekUtils.js";
 import { DEFAULT_DOMAIN_PROFILE } from "../rules/domainProfileService.js";
 import {
@@ -10,15 +9,24 @@ import {
   addValueToCustomBucket,
   collectEventPivotMetricDefs,
   finalizeCustomBuckets,
-  parseMetricNumber,
+  LedgerReconciliationTracker,
+  parseStrictNumberCell,
   type CustomMetricBucket,
 } from "./eventPivot.js";
+import { safeUpsertUsageRows } from "./safeUpsert.js";
+import {
+  generateBatchId,
+  recordImportBatch,
+  savePreImportBatchSnapshot,
+} from "./importBatchService.js";
 import type {
   CustomMetricColumnConfig,
   CustomMetricDefinition,
   DomainProfile,
   EventPivotConfig,
   EventValueMapping,
+  ImportQualityReport,
+  ImportRowIssue,
 } from "../types.js";
 
 export interface CsvImportResult {
@@ -27,6 +35,8 @@ export interface CsvImportResult {
   periods: string[];
   mode: "upsert" | "replace";
   warnings: string[];
+  batchId?: string;
+  quality?: ImportQualityReport;
 }
 
 export type CanonicalField =
@@ -513,8 +523,68 @@ export function importUsageCsv(
   if (colIdx.name === -1) {
     warnings.push("未检测到名称列（name/user_name/机构名称），已自动使用 ID 作为默认展示名");
   }
+  const sourceLabel = options?.sourceName?.trim() || "uploaded.csv";
   let dateBucketedCount = 0;
   let eventPivotRows = 0;
+  let skippedRows = 0;
+  let missingCellCount = 0;
+  let invalidNumberCount = 0;
+  let negativeNumberCount = 0;
+  let totalIssueCount = 0;
+  const rowIssues: ImportRowIssue[] = [];
+  const pushIssue = (issue: ImportRowIssue) => {
+    totalIssueCount++;
+    if (rowIssues.length < 100) {
+      rowIssues.push(issue);
+    }
+  };
+  const reconciliationTracker = eventPivotSpec ? new LedgerReconciliationTracker() : null;
+
+  const parseStdNumCell = (
+    rawVal: string | undefined,
+    rowNumber: number,
+    entityId: string,
+    fieldIdx: number
+  ): number => {
+    if (fieldIdx < 0) return 0;
+    const parsed = parseStrictNumberCell(rawVal);
+    if (parsed.status === "missing") {
+      missingCellCount++;
+      return 0;
+    }
+    if (parsed.status === "invalid") {
+      invalidNumberCount++;
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber,
+        entityId,
+        columnName: headers[fieldIdx],
+        rawValue: parsed.raw,
+        severity: "warning",
+        code: "INVALID_NUMBER",
+        message: `列「${headers[fieldIdx]}」包含无法识别的非数字文本「${parsed.raw}」`,
+        resolution: "已按 0 处理，建议核对原表单元格",
+      });
+      return 0;
+    }
+    if (parsed.status === "negative") {
+      negativeNumberCount++;
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber,
+        entityId,
+        columnName: headers[fieldIdx],
+        rawValue: parsed.raw,
+        severity: "warning",
+        code: "NEGATIVE_NUMBER",
+        message: `列「${headers[fieldIdx]}」出现负数「${parsed.raw}」`,
+        resolution: "普通汇总表非负字段已按 0 处理（若是流水扣费请开启「原始流水自动算账」）",
+      });
+      return 0;
+    }
+    return Math.round(parsed.value);
+  };
+
   const aggregatedMap = new Map<
     string,
     {
@@ -530,11 +600,13 @@ export function importUsageCsv(
       failed: number;
       succeeded: number;
       adopted: number;
+      firstRowNumber: number;
       customBuckets: Record<string, CustomMetricBucket>;
     }
   >();
 
   for (let i = 1; i < lines.length; i++) {
+    const rowNumber = i + 1;
     const cols = parseCsvLine(lines[i]);
     const entityId = cleanTextCell(cols[colIdx.id], "");
     const entityName =
@@ -543,8 +615,20 @@ export function importUsageCsv(
       colIdx.period >= 0 ? cleanTextCell(cols[colIdx.period], "") : fallbackPeriod;
 
     if (!entityId || !rawPeriod) {
+      skippedRows++;
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber,
+        entityId: entityId || undefined,
+        columnName: !entityId ? headers[colIdx.id] : colIdx.period >= 0 ? headers[colIdx.period] : "period",
+        rawValue: !entityId ? cols[colIdx.id] || "" : cols[colIdx.period] || "",
+        severity: "error",
+        code: "MISSING_KEY_OR_PERIOD",
+        message: !entityId ? "缺少主体唯一标识(ID)" : "缺少统计周期/日期",
+        resolution: "已跳过该行，未入库",
+      });
       if (warnings.length < 20) {
-        warnings.push(`第 ${i + 1} 行缺少必填标识或周期字段，已自动跳过`);
+        warnings.push(`第 ${rowNumber} 行缺少必填标识或周期字段，已自动跳过`);
       }
       continue;
     }
@@ -554,9 +638,20 @@ export function importUsageCsv(
     if (normPeriod.convertedFromDate) {
       dateBucketedCount++;
     } else if (!normPeriod.isValidIsoWeek) {
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber,
+        entityId,
+        columnName: colIdx.period >= 0 ? headers[colIdx.period] : "period",
+        rawValue: rawPeriod,
+        severity: "warning",
+        code: "INVALID_PERIOD",
+        message: `周期「${rawPeriod}」非标准 ISO 周次或日期格式`,
+        resolution: "已按原文本保留，可能影响周环比与连续周计算",
+      });
       if (warnings.length < 20) {
         warnings.push(
-          `第 ${i + 1} 行 (${entityId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式，可能影响周环比与连续周计算`
+          `第 ${rowNumber} 行 (${entityId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式，可能影响周环比与连续周计算`
         );
       }
     }
@@ -590,6 +685,7 @@ export function importUsageCsv(
         failed: 0,
         succeeded: 0,
         adopted: 0,
+        firstRowNumber: rowNumber,
         customBuckets: {},
       };
       aggregatedMap.set(rowKey, target);
@@ -599,21 +695,67 @@ export function importUsageCsv(
       target.segment = segment !== "Standard" ? segment : target.segment;
     }
 
-    if (eventPivotSpec) {
+    if (eventPivotSpec && reconciliationTracker) {
       eventPivotRows++;
-      const evtVal = cleanTextCell(cols[eventPivotSpec.eventColIdx], "").toLowerCase();
+      reconciliationTracker.totalLedgerRows++;
+      const rawEvtCell = cleanTextCell(cols[eventPivotSpec.eventColIdx], "");
+      const evtVal = rawEvtCell.toLowerCase();
       const mapped = eventPivotSpec.mappingByVal.get(evtVal);
-      const amt =
-        eventPivotSpec.amountColIdx >= 0 ? parseNonNegInt(cols[eventPivotSpec.amountColIdx]) : 0;
-      if (mapped) {
+
+      let amt = 0;
+      if (eventPivotSpec.amountColIdx >= 0) {
+        const parsedAmt = parseStrictNumberCell(cols[eventPivotSpec.amountColIdx]);
+        if (parsedAmt.status === "missing") {
+          missingCellCount++;
+        } else if (parsedAmt.status === "invalid") {
+          invalidNumberCount++;
+          pushIssue({
+            tableName: sourceLabel,
+            rowNumber,
+            entityId,
+            columnName: headers[eventPivotSpec.amountColIdx],
+            rawValue: parsedAmt.raw,
+            severity: "warning",
+            code: "INVALID_NUMBER",
+            message: `流水金额列「${headers[eventPivotSpec.amountColIdx]}」出现非法文本「${parsedAmt.raw}」`,
+            resolution: "已按 0 记账，请核对原流水金额",
+          });
+        } else if (parsedAmt.status === "negative") {
+          // 流水扣费常带负号（例如 -500），自动取绝对值记账，绝不悄悄归零
+          amt = Math.abs(Math.round(parsedAmt.value));
+          reconciliationTracker.absConvertedCount++;
+        } else {
+          amt = Math.round(parsedAmt.value);
+        }
+      }
+
+      if (!mapped) {
+        reconciliationTracker.recordUnmapped(rawEvtCell);
+        pushIssue({
+          tableName: sourceLabel,
+          rowNumber,
+          entityId,
+          columnName: headers[eventPivotSpec.eventColIdx],
+          rawValue: rawEvtCell || "(空)",
+          severity: "warning",
+          code: "UNMAPPED_EVENT",
+          message: `流水状态「${rawEvtCell || "(空)"}」未命中任何算账规则`,
+          resolution: "该条流水未计入任何指标，建议在流水算账中补充映射规则",
+        });
+      } else if (mapped.action === "ignore") {
+        reconciliationTracker.ignoredRows++;
+      } else {
+        reconciliationTracker.accountedRows++;
         switch (mapped.action) {
           case "usage_and_submit":
             usage = amt;
             submitted = 1;
+            reconciliationTracker.grossDeductAmount += amt;
             break;
           case "rollback_and_fail":
             failed = 1;
             rollbackDeduction = amt;
+            reconciliationTracker.rollbackAmount += amt;
             break;
           case "submit_only":
             submitted = 1;
@@ -629,10 +771,12 @@ export function importUsageCsv(
             break;
           case "outcome_only":
             outcome = amt;
+            reconciliationTracker.outcomeAmount += amt;
             break;
           case "custom_metric_sum":
             if (mapped.customMetricKey?.trim()) {
               addValueToCustomBucket(target.customBuckets, mapped.customMetricKey.trim(), amt, "sum");
+              reconciliationTracker.customSumAmount += amt;
             }
             break;
           case "custom_metric_count":
@@ -640,17 +784,15 @@ export function importUsageCsv(
               addValueToCustomBucket(target.customBuckets, mapped.customMetricKey.trim(), 1, "sum");
             }
             break;
-          case "ignore":
-            break;
         }
       }
     } else {
-      usage = colIdx.usage >= 0 ? parseNonNegInt(cols[colIdx.usage]) : 0;
-      outcome = colIdx.outcome >= 0 ? parseNonNegInt(cols[colIdx.outcome]) : 0;
-      failed = colIdx.failed >= 0 ? parseNonNegInt(cols[colIdx.failed]) : 0;
-      submitted = colIdx.submitted >= 0 ? parseNonNegInt(cols[colIdx.submitted]) : 0;
-      succeeded = colIdx.succeeded >= 0 ? parseNonNegInt(cols[colIdx.succeeded]) : 0;
-      adopted = colIdx.adopted >= 0 ? parseNonNegInt(cols[colIdx.adopted]) : 0;
+      usage = parseStdNumCell(cols[colIdx.usage], rowNumber, entityId, colIdx.usage);
+      outcome = parseStdNumCell(cols[colIdx.outcome], rowNumber, entityId, colIdx.outcome);
+      failed = parseStdNumCell(cols[colIdx.failed], rowNumber, entityId, colIdx.failed);
+      submitted = parseStdNumCell(cols[colIdx.submitted], rowNumber, entityId, colIdx.submitted);
+      succeeded = parseStdNumCell(cols[colIdx.succeeded], rowNumber, entityId, colIdx.succeeded);
+      adopted = parseStdNumCell(cols[colIdx.adopted], rowNumber, entityId, colIdx.adopted);
     }
 
     target.usage += usage;
@@ -662,14 +804,56 @@ export function importUsageCsv(
     target.adopted += adopted;
 
     for (const cs of customColSpecs) {
-      const val = parseMetricNumber(cols[cs.idx]);
-      addValueToCustomBucket(target.customBuckets, cs.def.key, val, cs.def.aggregation);
+      const parsedCm = parseStrictNumberCell(cols[cs.idx]);
+      if (parsedCm.status === "missing") {
+        missingCellCount++;
+        // 缺失值绝不塞入 avg/max/sum 桶，避免拉低真实均值
+        continue;
+      }
+      if (parsedCm.status === "invalid") {
+        invalidNumberCount++;
+        pushIssue({
+          tableName: sourceLabel,
+          rowNumber,
+          entityId,
+          columnName: headers[cs.idx],
+          rawValue: parsedCm.raw,
+          severity: "warning",
+          code: "INVALID_NUMBER",
+          message: `自定义指标列「${headers[cs.idx]}」出现非数字文本「${parsedCm.raw}」`,
+          resolution: "已跳过该单元格，不计入求和或均值分母",
+        });
+        continue;
+      }
+      addValueToCustomBucket(target.customBuckets, cs.def.key, parsedCm.value, cs.def.aggregation);
     }
   }
 
-  // 汇总完成后再做净消耗扣减与漏斗一致性校验（适配逐行流水算账）
+  // 汇总完成后再做净消耗扣减、流水对账与漏斗一致性校验
   const parsedRows = Array.from(aggregatedMap.values()).map((r) => {
-    const netUsage = Math.max(0, r.usage - r.rollbackDeduction);
+    let netUsage = r.usage - r.rollbackDeduction;
+    if (netUsage < 0) {
+      const clampedDiff = Math.abs(netUsage);
+      if (reconciliationTracker) {
+        reconciliationTracker.clampedDiffAmount += clampedDiff;
+      }
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber: r.firstRowNumber,
+        entityId: r.id,
+        columnName: "usage",
+        rawValue: `${r.usage} - ${r.rollbackDeduction}`,
+        severity: "warning",
+        code: "ROLLBACK_EXCEEDS_USAGE",
+        message: `主体 ${r.id} (${r.period}) 回滚冲减(${r.rollbackDeduction})大于当周毛消耗(${r.usage})`,
+        resolution: `净消耗已保底为 0，产生截断差额 ${clampedDiff}（可能存在跨周退款）`,
+      });
+      netUsage = 0;
+    }
+    if (reconciliationTracker) {
+      reconciliationTracker.netUsageAmount += netUsage;
+    }
+
     let submitted = r.submitted;
     let failed = r.failed;
     let succeeded = r.succeeded;
@@ -683,6 +867,17 @@ export function importUsageCsv(
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;
     } else if (submitted > 0 && failed > submitted) {
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber: r.firstRowNumber,
+        entityId: r.id,
+        columnName: "failed",
+        rawValue: `${failed}/${submitted}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `失败数(${failed})大于发起数(${submitted})`,
+        resolution: `失败数已自动截断为 ${submitted}，成功数置 0`,
+      });
       if (warnings.length < 20) {
         warnings.push(
           `主体 (${r.id}/${r.period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
@@ -692,6 +887,17 @@ export function importUsageCsv(
       succeeded = 0;
     } else if (submitted > 0 && failed + succeeded > submitted) {
       const correctedSubmitted = failed + succeeded;
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber: r.firstRowNumber,
+        entityId: r.id,
+        columnName: "submitted",
+        rawValue: `${submitted} < ${failed}+${succeeded}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})`,
+        resolution: `发起数已自动修正为 ${correctedSubmitted}`,
+      });
       if (warnings.length < 20) {
         warnings.push(
           `主体 (${r.id}/${r.period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已自动修正发起数为 ${correctedSubmitted}`
@@ -701,6 +907,17 @@ export function importUsageCsv(
     }
 
     if (succeeded > 0 && adopted > succeeded) {
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber: r.firstRowNumber,
+        entityId: r.id,
+        columnName: "adopted",
+        rawValue: `${adopted}/${succeeded}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `采纳/下载数(${adopted})大于成功数(${succeeded})`,
+        resolution: `采纳数已自动截断为 ${succeeded}`,
+      });
       if (warnings.length < 20) {
         warnings.push(
           `主体 (${r.id}/${r.period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
@@ -708,6 +925,17 @@ export function importUsageCsv(
       }
       adopted = succeeded;
     } else if (submitted > 0 && succeeded === 0 && adopted > 0) {
+      pushIssue({
+        tableName: sourceLabel,
+        rowNumber: r.firstRowNumber,
+        entityId: r.id,
+        columnName: "adopted",
+        rawValue: String(adopted),
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `成功数为 0 但采纳/下载数为 ${adopted}`,
+        resolution: "采纳数已自动修正为 0",
+      });
       if (warnings.length < 20) {
         warnings.push(
           `主体 (${r.id}/${r.period}) 成功数为 0 但采纳/下载数为 ${adopted}，已自动修正为 0`
@@ -743,52 +971,51 @@ export function importUsageCsv(
     throw new Error("CSV 中未解析出任何有效数据行，请检查格式。");
   }
 
-  const db = getDb();
-  const upsertStmt = db.prepare(`
-    INSERT INTO usage_metrics_weekly (
-      id, name, owner, segment, period,
-      usage, outcome,
-      submitted, failed, succeeded, adopted, custom_metrics_json
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id, period) DO UPDATE SET
-      name = excluded.name,
-      owner = excluded.owner,
-      segment = excluded.segment,
-      usage = excluded.usage,
-      outcome = excluded.outcome,
-      submitted = excluded.submitted,
-      failed = excluded.failed,
-      succeeded = excluded.succeeded,
-      adopted = excluded.adopted,
-      custom_metrics_json = excluded.custom_metrics_json
-  `);
+  // 计算本次导入明确提供的字段集合（用于增量更新保护，未提供的列绝不覆盖归零）
+  const presentFields = new Set<CanonicalField>();
+  (Object.keys(colIdx) as CanonicalField[]).forEach((f) => {
+    if (colIdx[f] >= 0) presentFields.add(f);
+  });
+  if (eventPivotSpec) {
+    for (const m of eventPivotSpec.mappingByVal.values()) {
+      if (m.action === "usage_and_submit") {
+        presentFields.add("usage");
+        presentFields.add("submitted");
+      } else if (m.action === "rollback_and_fail") {
+        presentFields.add("usage");
+        presentFields.add("failed");
+      } else if (m.action === "submit_only") {
+        presentFields.add("submitted");
+      } else if (m.action === "success_only") {
+        presentFields.add("succeeded");
+      } else if (m.action === "fail_only") {
+        presentFields.add("failed");
+      } else if (m.action === "adopt_only") {
+        presentFields.add("adopted");
+      } else if (m.action === "outcome_only") {
+        presentFields.add("outcome");
+      }
+    }
+  }
+  // 漏斗推导字段同步加入 presentFields
+  if (presentFields.has("submitted") && !presentFields.has("succeeded")) {
+    presentFields.add("succeeded");
+  }
+  if (presentFields.has("submitted") && presentFields.has("succeeded") && !presentFields.has("failed")) {
+    presentFields.add("failed");
+  }
+  if (!presentFields.has("submitted") && (presentFields.has("succeeded") || presentFields.has("failed"))) {
+    presentFields.add("submitted");
+  }
 
-  db.exec("BEGIN TRANSACTION;");
-  try {
-    if (mode === "replace") {
-      db.exec("DELETE FROM usage_metrics_weekly;");
-    }
-    for (const r of parsedRows) {
-      upsertStmt.run(
-        r.id,
-        r.name,
-        r.owner,
-        r.segment,
-        r.period,
-        r.usage,
-        r.outcome,
-        r.submitted,
-        r.failed,
-        r.succeeded,
-        r.adopted,
-        JSON.stringify(r.customMetrics)
-      );
-    }
-    db.exec("COMMIT;");
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
+  const batchId = generateBatchId();
+  const rollbackSnapshotFile = savePreImportBatchSnapshot(batchId);
+  const upsertStats = safeUpsertUsageRows(parsedRows, presentFields, mode);
+
+  if (upsertStats.protectedFields.length > 0) {
+    warnings.push(
+      `增量更新保护生效：已自动保留原库中未在本次文件出现的字段（${upsertStats.protectedFields.join("、")}），未做归零覆盖`
+    );
   }
 
   const allMetricDefs: CustomMetricDefinition[] = [
@@ -803,6 +1030,38 @@ export function importUsageCsv(
     clearCustomMetricDefinitions();
   }
 
+  const reconciliation = reconciliationTracker ? reconciliationTracker.finalize() : null;
+  const quality: ImportQualityReport = {
+    totalSourceRows: lines.length - 1,
+    parsedRows: lines.length - 1 - skippedRows,
+    skippedRows,
+    missingCellCount,
+    invalidNumberCount,
+    negativeNumberCount,
+    protectedFields: upsertStats.protectedFields,
+    insertedRows: upsertStats.insertedRows,
+    updatedRows: upsertStats.updatedRows,
+    totalIssueCount,
+    rowIssues,
+    reconciliation,
+  };
+
+  recordImportBatch({
+    batchId,
+    sourceType: "single_csv",
+    sourceNames: [sourceLabel],
+    mode,
+    importedRows: parsedRows.length,
+    insertedRows: upsertStats.insertedRows,
+    updatedRows: upsertStats.updatedRows,
+    skippedRows,
+    issueCount: totalIssueCount,
+    protectedFields: upsertStats.protectedFields,
+    reconciliation,
+    rowIssues,
+    rollbackSnapshotFile,
+  });
+
   const uniqueEntities = new Set(parsedRows.map((r) => r.id)).size;
   const periods = Array.from(new Set(parsedRows.map((r) => r.period))).sort();
 
@@ -811,6 +1070,8 @@ export function importUsageCsv(
     uniqueEntities,
     periods,
     mode,
-    warnings: warnings.slice(0, 10),
+    warnings: warnings.slice(0, 15),
+    batchId,
+    quality,
   };
 }

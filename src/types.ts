@@ -251,3 +251,96 @@ export interface InspectionResult {
   healthReportMarkdown: string;
   ownerScriptsMarkdown: string;
 }
+
+export type ImportIssueCode =
+  | "MISSING_KEY_OR_PERIOD"
+  | "INVALID_PERIOD"
+  | "MISSING_NUMBER"
+  | "INVALID_NUMBER"
+  | "NEGATIVE_NUMBER"
+  | "ABS_CONVERTED"
+  | "FUNNEL_CLAMPED"
+  | "UNMAPPED_EVENT"
+  | "ROLLBACK_EXCEEDS_USAGE";
+
+export interface ImportRowIssue {
+  tableName: string;
+  rowNumber: number;
+  entityId?: string;
+  columnName?: string;
+  rawValue?: string;
+  severity: "error" | "warning";
+  code: ImportIssueCode;
+  message: string;
+  resolution: string;
+}
+
+export interface LedgerReconciliationReport {
+  enabled: boolean;
+  totalLedgerRows: number;
+  accountedRows: number;
+  ignoredRows: number;
+  unmappedRows: number;
+  unmappedEventValues: Array<{ value: string; count: number }>;
+  absConvertedCount: number;
+  grossDeductAmount: number;
+  rollbackAmount: number;
+  clampedDiffAmount: number;
+  netUsageAmount: number;
+  customSumAmount: number;
+  outcomeAmount: number;
+  isBalanced: boolean;
+  balanceFormula: string;
+  notes: string[];
+}
+
+export interface ImportQualityReport {
+  totalSourceRows: number;
+  parsedRows: number;
+  skippedRows: number;
+  missingCellCount: number;
+  invalidNumberCount: number;
+  negativeNumberCount: number;
+  protectedFields: string[];
+  insertedRows: number;
+  updatedRows: number;
+  totalIssueCount: number;
+  rowIssues: ImportRowIssue[];
+  reconciliation: LedgerReconciliationReport | null;
+}
+
+export interface ImportBatchRecord {
+  id: number;
+  batchId: string;
+  sourceType: "single_csv" | "multi_table";
+  sourceNames: string[];
+  mode: "upsert" | "replace";
+  importedRows: number;
+  insertedRows: number;
+  updatedRows: number;
+  skippedRows: number;
+  issueCount: number;
+  protectedFields: string[];
+  reconciliation: LedgerReconciliationReport | null;
+  rowIssues: ImportRowIssue[];
+  rollbackSnapshotFile: string | null;
+  rolledBack: boolean;
+  createdAt: string;
+}
+
+export interface MetricGlossaryItem {
+  id: string;
+  name: string;
+  category: "core_kpi" | "funnel" | "tier_rule" | "custom_metric" | "data_governance";
+  formula: string;
+  numerator?: string;
+  denominator?: string;
+  missingValuePolicy: string;
+  description: string;
+}
+
+export interface MetricGlossaryDoc {
+  generatedAt: string;
+  presetName: string;
+  items: MetricGlossaryItem[];
+}

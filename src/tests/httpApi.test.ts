@@ -348,8 +348,53 @@ async function runHttpApiTests(): Promise<void> {
     assert.equal(((await restoreLocalResp.json()) as any).ok, true);
     console.log("   ✅ Step 7 通过！\n");
 
+    // 2.7 v0.9.2 P0 数据可信度 HTTP 端到端验证：指标口径 + 导入批次 + 一键撤回
+    console.log("▶️  [Step 8] 验证 v0.9.2 接口：/api/metrics/glossary、/api/import-batches 与批次撤回...");
+    const glossaryResp = await fetch(`${baseUrl}/api/metrics/glossary`);
+    assert.equal(glossaryResp.status, 200);
+    const glossaryJson = (await glossaryResp.json()) as any;
+    assert.equal(glossaryJson.ok, true);
+    assert.ok(Array.isArray(glossaryJson.glossary?.items) && glossaryJson.glossary.items.length >= 8);
+
+    const badBatchCsvResp = await fetch(`${baseUrl}/api/import-csv`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        csvText: "id,name,owner,period,usage,outcome\nHTTP_BAD_1,错表测试,未知,2026-W11,999,0",
+        mode: "replace",
+        sourceName: "http_bad_batch.csv",
+      }),
+    });
+    assert.equal(badBatchCsvResp.status, 200);
+    const badBatchJson = (await badBatchCsvResp.json()) as any;
+    assert.ok(badBatchJson.batchId, "导入接口应返回 batchId");
+
+    const batchesResp = await fetch(`${baseUrl}/api/import-batches`);
+    assert.equal(batchesResp.status, 200);
+    const batchesJson = (await batchesResp.json()) as any;
+    assert.ok(
+      batchesJson.batches.some((b: any) => b.batchId === badBatchJson.batchId),
+      "批次列表应包含刚刚记录的导入批次"
+    );
+
+    const rollbackResp = await fetch(
+      `${baseUrl}/api/import-batches/${encodeURIComponent(badBatchJson.batchId)}/rollback`,
+      { method: "POST" }
+    );
+    assert.equal(rollbackResp.status, 200);
+    const rollbackJson = (await rollbackResp.json()) as any;
+    assert.equal(rollbackJson.ok, true);
+    assert.equal(rollbackJson.batch.rolledBack, true);
+
+    const dashAfterRollback = (await (await fetch(`${baseUrl}/api/dashboard`)).json()) as any;
+    assert.ok(
+      !dashAfterRollback.evaluations.some((e: any) => e.id === "HTTP_BAD_1"),
+      "撤回批次后误导入主体应已清除"
+    );
+    console.log("   ✅ Step 8 通过！\n");
+
     console.log("================================================================");
-    console.log("🎉 v0.7–v0.9.1 端到端 HTTP 集成测试全部 100% 通过！");
+    console.log("🎉 v0.7–v0.9.2 端到端 HTTP 集成测试全部 100% 通过！");
     console.log("================================================================");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

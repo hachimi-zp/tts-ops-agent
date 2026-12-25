@@ -24,6 +24,7 @@
         <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
         <button class="btn btn-outline" id="domainConfigBtn" type="button">🌐 业务场景</button>
         <button class="btn btn-outline" id="rulesConfigBtn" type="button">🎛️ 规则阈值</button>
+        <button class="btn btn-outline" id="glossaryOpenBtn" type="button">📖 指标口径</button>
         <button class="btn btn-outline btn-shield-on" id="privacyBackupBtn" type="button">🛡️ 脱敏已开 · 备份</button>
         <button class="btn btn-outline" id="resetSeedBtn" type="button">🔄 重置演示数据</button>
         <button class="btn btn-outline" id="feishuConfigBtn" type="button">⚙️ 飞书 Webhook</button>
@@ -223,6 +224,38 @@
         </div>
         <div class="memory-list" id="memoryListContainer"></div>
       </section>
+    </section>
+
+    <!-- Area 5: Import Batch Audit, Reconciliation & Row-Level Issue Tracker -->
+    <section class="panel batch-panel" id="importBatchesSection">
+      <div class="panel-header">
+        <div>
+          <h2>🧾 导入批次记录、流水对账与异常行追踪</h2>
+          <p class="panel-desc">每次导入自动留存批次快照与数据体检报告：支持核对流水金额平衡、定位具体异常行，导错可一键撤回</p>
+        </div>
+        <div class="panel-btn-group">
+          <button class="btn btn-outline btn-sm" id="openGlossaryFromBatchBtn" type="button">📖 查看指标与对账口径</button>
+          <button class="btn btn-outline btn-sm" id="refreshBatchesBtn" type="button">🔄 刷新批次</button>
+        </div>
+      </div>
+      <div class="table-wrap table-wrap-compact">
+        <table class="data-table data-table-compact">
+          <thead>
+            <tr>
+              <th>导入时间 / 批次号</th>
+              <th>来源文件</th>
+              <th>写入方式 &amp; 增量保护</th>
+              <th class="num">入库（新增/更新/跳过）</th>
+              <th>流水对账</th>
+              <th>异常行定位</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="importBatchesBody">
+            <tr><td colspan="7" class="empty-state">暂无导入批次记录（导入任意 CSV / Excel 后将自动记录）</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </div>
 
@@ -666,6 +699,43 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-outline" id="privacyBackupDoneBtn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Metric Glossary Modal -->
+  <div class="modal-backdrop hidden" id="glossaryModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h3>📖 指标口径与防误报说明</h3>
+          <div class="metric-sub" id="glossarySubtitle">所有大盘 KPI、漏斗比率、缺失值与对账规则的透明计算口径</div>
+        </div>
+        <button class="modal-close" id="glossaryModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="glossaryContentBox" class="glossary-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="glossaryDoneBtn" type="button">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import Batch Detail (Reconciliation + Row-Level Issues) Modal -->
+  <div class="modal-backdrop hidden" id="batchDetailModal">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="batchDetailTitle">🔍 导入批次体检与异常行定位</h3>
+          <div class="metric-sub" id="batchDetailSub">--</div>
+        </div>
+        <button class="modal-close" id="batchDetailModalClose" type="button">✕</button>
+      </div>
+      <div class="modal-body" id="batchDetailBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" id="batchCopyIssuesBtn" type="button">📋 复制异常行清单</button>
+        <button class="btn btn-primary" id="batchDetailDoneBtn" type="button">关闭</button>
       </div>
     </div>
   </div>

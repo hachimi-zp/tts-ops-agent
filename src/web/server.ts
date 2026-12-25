@@ -63,6 +63,12 @@ import {
   restoreBackupSnapshot,
   restoreLocalAutoBackup,
 } from "../db/backupService.js";
+import {
+  getImportBatchById,
+  listImportBatches,
+  rollbackImportBatch,
+} from "../db/importBatchService.js";
+import { buildMetricGlossary } from "../rules/metricGlossaryService.js";
 import type {
   CustomMetricColumnConfig,
   CustomMetricDefinition,
@@ -314,6 +320,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const ownerScriptCards = buildOwnerScriptCards(periodLabel, evaluations, domainProfile);
   const privacySettings = getPrivacySettings();
   const localBackups = listLocalAutoBackups();
+  const importBatches = listImportBatches(15);
+  const metricGlossary = buildMetricGlossary(domainProfile, ruleThresholds, customMetrics);
 
   return {
     periodLabel,
@@ -325,6 +333,8 @@ function buildDashboardSnapshot(router: OpsRouter) {
     customAlertRules,
     privacySettings,
     localBackups,
+    importBatches,
+    metricGlossary,
     kpi: {
       totalEntities: evaluations.length,
       totalUsage,
@@ -788,6 +798,50 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           return;
         }
         sendJson(res, 200, { ok: true, deletedId: id, message: `已删除导入模板 #${id}` });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/metrics/glossary") {
+        sendJson(res, 200, {
+          ok: true,
+          glossary: buildMetricGlossary(),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/import-batches") {
+        const limitParam = Number(urlObj.searchParams.get("limit") || 20);
+        sendJson(res, 200, {
+          ok: true,
+          batches: listImportBatches(Number.isFinite(limitParam) ? limitParam : 20),
+        });
+        return;
+      }
+
+      const batchDetailMatch = pathname.match(/^\/api\/import-batches\/([^/]+)$/);
+      if (method === "GET" && batchDetailMatch) {
+        const batchId = decodeURIComponent(batchDetailMatch[1]);
+        const batch = getImportBatchById(batchId);
+        if (!batch) {
+          sendJson(res, 404, { ok: false, error: `未找到导入批次 ${batchId}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, batch });
+        return;
+      }
+
+      const batchRollbackMatch = pathname.match(/^\/api\/import-batches\/([^/]+)\/rollback$/);
+      if (method === "POST" && batchRollbackMatch) {
+        const batchId = decodeURIComponent(batchRollbackMatch[1]);
+        const { batch, restoredStats } = rollbackImportBatch(batchId);
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          batch,
+          restoredStats,
+          ack,
+          message: `已一键撤回导入批次 ${batchId}，数据库已恢复至该次导入前状态（${restoredStats.usageRows} 条记录），并触发重新巡检。`,
+        });
         return;
       }
 

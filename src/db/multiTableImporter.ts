@@ -4,7 +4,6 @@ import {
   cleanTextCell,
   isBlankCsvLine,
   parseCsvLine,
-  parseNonNegInt,
   resolveHeaderIndex,
   trimTrailingEmptyHeaders,
   type CanonicalField,
@@ -14,12 +13,19 @@ import {
   collectEventPivotMetricDefs,
   finalizeCustomBuckets,
   inspectTableSemantics,
+  LedgerReconciliationTracker,
   mergeCustomBucketMaps,
-  parseMetricNumber,
+  parseStrictNumberCell,
   type CandidateNumericColumn,
   type CustomMetricBucket,
   type SuggestedEventPivot,
 } from "./eventPivot.js";
+import { safeUpsertUsageRows } from "./safeUpsert.js";
+import {
+  generateBatchId,
+  recordImportBatch,
+  savePreImportBatchSnapshot,
+} from "./importBatchService.js";
 import { inferPeriodFromFileName, normalizePeriodLabel } from "../rules/weekUtils.js";
 import {
   clearCustomMetricDefinitions,
@@ -31,6 +37,8 @@ import type {
   CustomMetricDefinition,
   EventPivotConfig,
   EventValueMapping,
+  ImportQualityReport,
+  ImportRowIssue,
 } from "../types.js";
 
 export type MultiTableRole = "auto" | "dimension" | "fact";
@@ -107,12 +115,14 @@ export interface MultiTablePreviewResult {
   unmatchedDimensionIds: string[];
   previewRows: MergedUsageRecord[];
   warnings: string[];
+  quality?: ImportQualityReport;
 }
 
 export interface MultiTableImportResult extends MultiTablePreviewResult {
   mode: "upsert" | "replace";
   importedRows: number;
   updatedExistingRows: number;
+  batchId?: string;
 }
 
 const ALL_CANONICAL_FIELDS: CanonicalField[] = [
@@ -261,6 +271,7 @@ interface ResolvedEventPivotSpec {
 
 interface ParsedTableBundle {
   tableName: string;
+  headers: string[];
   role: "dimension" | "fact";
   joinKeyHeader: string;
   periodHeader: string | null;
@@ -454,6 +465,7 @@ function resolveTableBundle(source: MultiTableSourceInput): ParsedTableBundle {
 
   return {
     tableName,
+    headers,
     role: resolvedRole,
     joinKeyHeader: headers[colIdx.id],
     periodHeader: colIdx.period >= 0 ? headers[colIdx.period] : defaultPeriod ? `(默认:${defaultPeriod})` : null,
@@ -489,6 +501,8 @@ interface FactAccumulator {
   failed: number;
   succeeded: number;
   adopted: number;
+  sourceTable: string;
+  firstRowNumber: number;
   customBuckets: Record<string, CustomMetricBucket>;
 }
 
@@ -497,6 +511,7 @@ interface ComputedMultiTablePlan {
   mergedRows: MergedUsageRecord[];
   dimensionMap: Map<string, DimensionRecord>;
   customMetricDefinitions: CustomMetricDefinition[];
+  allPresentFields: Set<CanonicalField>;
 }
 
 function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTablePlan {
@@ -516,20 +531,53 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
 
   const dimensionMap = new Map<string, DimensionRecord>();
   const factMap = new Map<string, FactAccumulator>();
+  const allPresentFields = new Set<CanonicalField>();
+  for (const b of bundles) {
+    for (const f of b.presentFields) allPresentFields.add(f);
+  }
+
+  let totalSourceRows = 0;
+  let totalSkippedRows = 0;
+  let missingCellCount = 0;
+  let invalidNumberCount = 0;
+  let negativeNumberCount = 0;
+  let totalIssueCount = 0;
+  const rowIssues: ImportRowIssue[] = [];
+  const pushIssue = (issue: ImportRowIssue) => {
+    totalIssueCount++;
+    if (rowIssues.length < 100) {
+      rowIssues.push(issue);
+    }
+  };
+  const hasAnyEventPivot = bundles.some((b) => b.role === "fact" && Boolean(b.eventPivotSpec));
+  const reconciliationTracker = hasAnyEventPivot ? new LedgerReconciliationTracker() : null;
 
   const cleanCell = (raw: string | undefined): string => cleanTextCell(raw, "");
 
   // 1. 解析维度表
   for (const b of bundles.filter((item) => item.role === "dimension")) {
+    totalSourceRows += b.dataLines.length;
     let parsedCount = 0;
     let skippedDimRows = 0;
     const skippedDimSamples: number[] = [];
     for (let i = 0; i < b.dataLines.length; i++) {
+      const rowNumber = i + 2;
       const cols = parseCsvLine(b.dataLines[i]);
       const rawId = cleanCell(cols[b.colIdx.id]);
       if (!rawId) {
         skippedDimRows++;
-        if (skippedDimSamples.length < 3) skippedDimSamples.push(i + 2);
+        totalSkippedRows++;
+        if (skippedDimSamples.length < 3) skippedDimSamples.push(rowNumber);
+        pushIssue({
+          tableName: b.tableName,
+          rowNumber,
+          columnName: b.joinKeyHeader,
+          rawValue: cols[b.colIdx.id] || "",
+          severity: "error",
+          code: "MISSING_KEY_OR_PERIOD",
+          message: "维度表该行缺少关联主键值",
+          resolution: "已跳过该行，未参与关联",
+        });
         continue;
       }
       parsedCount++;
@@ -564,6 +612,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
   let eventPivotTotal = 0;
   const collectedMetricDefs: CustomMetricDefinition[] = [];
   for (const b of bundles.filter((item) => item.role === "fact")) {
+    totalSourceRows += b.dataLines.length;
     for (const cs of b.customMetricSpecs) collectedMetricDefs.push(cs.def);
     if (b.eventPivotSpec) collectedMetricDefs.push(...b.eventPivotSpec.metricDefs);
 
@@ -572,14 +621,72 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     const skippedFactSamples: number[] = [];
     const localRows = new Map<string, FactAccumulator>();
 
+    const parseBundleNum = (
+      rawVal: string | undefined,
+      rowNumber: number,
+      entityId: string,
+      fieldIdx: number
+    ): number => {
+      if (fieldIdx < 0) return 0;
+      const parsed = parseStrictNumberCell(rawVal);
+      if (parsed.status === "missing") {
+        missingCellCount++;
+        return 0;
+      }
+      if (parsed.status === "invalid") {
+        invalidNumberCount++;
+        pushIssue({
+          tableName: b.tableName,
+          rowNumber,
+          entityId,
+          columnName: b.headers[fieldIdx],
+          rawValue: parsed.raw,
+          severity: "warning",
+          code: "INVALID_NUMBER",
+          message: `列「${b.headers[fieldIdx]}」包含无法识别的非数字文本「${parsed.raw}」`,
+          resolution: "已按 0 处理，建议核对原表单元格",
+        });
+        return 0;
+      }
+      if (parsed.status === "negative") {
+        negativeNumberCount++;
+        pushIssue({
+          tableName: b.tableName,
+          rowNumber,
+          entityId,
+          columnName: b.headers[fieldIdx],
+          rawValue: parsed.raw,
+          severity: "warning",
+          code: "NEGATIVE_NUMBER",
+          message: `列「${b.headers[fieldIdx]}」出现负数「${parsed.raw}」`,
+          resolution: "普通汇总表非负字段已按 0 处理（若是流水扣费请开启「原始流水自动算账」）",
+        });
+        return 0;
+      }
+      return Math.round(parsed.value);
+    };
+
     for (let i = 0; i < b.dataLines.length; i++) {
+      const rowNumber = i + 2;
       const cols = parseCsvLine(b.dataLines[i]);
       const rawId = cleanCell(cols[b.colIdx.id]);
       const rawPeriod =
         b.colIdx.period >= 0 ? cleanCell(cols[b.colIdx.period]) : b.defaultPeriod || "";
       if (!rawId || !rawPeriod) {
         skippedFactRows++;
-        if (skippedFactSamples.length < 3) skippedFactSamples.push(i + 2);
+        totalSkippedRows++;
+        if (skippedFactSamples.length < 3) skippedFactSamples.push(rowNumber);
+        pushIssue({
+          tableName: b.tableName,
+          rowNumber,
+          entityId: rawId || undefined,
+          columnName: !rawId ? b.joinKeyHeader : b.periodHeader || "period",
+          rawValue: !rawId ? cols[b.colIdx.id] || "" : cols[b.colIdx.period] || "",
+          severity: "error",
+          code: "MISSING_KEY_OR_PERIOD",
+          message: !rawId ? "缺少关联主键(ID)" : "缺少统计周期/日期",
+          resolution: "已跳过该行，未入库",
+        });
         continue;
       }
       const normPeriod = normalizePeriodLabel(rawPeriod);
@@ -587,9 +694,20 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       if (normPeriod.convertedFromDate) {
         dateBucketedTotal++;
       } else if (!normPeriod.isValidIsoWeek) {
+        pushIssue({
+          tableName: b.tableName,
+          rowNumber,
+          entityId: rawId,
+          columnName: b.periodHeader || "period",
+          rawValue: rawPeriod,
+          severity: "warning",
+          code: "INVALID_PERIOD",
+          message: `周期「${rawPeriod}」非标准 ISO 周次或日期格式`,
+          resolution: "已按原文本保留，可能影响周环比计算",
+        });
         if (warnings.length < 25) {
           warnings.push(
-            `事实表「${b.tableName}」第 ${i + 2} 行 (${rawId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式`
+            `事实表「${b.tableName}」第 ${rowNumber} 行 (${rawId}) 周期 "${rawPeriod}" 非标准 ISO 周次或日期格式`
           );
         }
       }
@@ -614,21 +732,66 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       };
       const rowCustomBuckets: Record<string, CustomMetricBucket> = {};
 
-      if (b.eventPivotSpec) {
+      if (b.eventPivotSpec && reconciliationTracker) {
         eventPivotTotal++;
-        const evtVal = cleanCell(cols[b.eventPivotSpec.eventColIdx]).toLowerCase();
+        reconciliationTracker.totalLedgerRows++;
+        const rawEvtCell = cleanCell(cols[b.eventPivotSpec.eventColIdx]);
+        const evtVal = rawEvtCell.toLowerCase();
         const mapped = b.eventPivotSpec.mappingByVal.get(evtVal);
-        const amt =
-          b.eventPivotSpec.amountColIdx >= 0 ? parseNonNegInt(cols[b.eventPivotSpec.amountColIdx]) : 0;
-        if (mapped) {
+
+        let amt = 0;
+        if (b.eventPivotSpec.amountColIdx >= 0) {
+          const parsedAmt = parseStrictNumberCell(cols[b.eventPivotSpec.amountColIdx]);
+          if (parsedAmt.status === "missing") {
+            missingCellCount++;
+          } else if (parsedAmt.status === "invalid") {
+            invalidNumberCount++;
+            pushIssue({
+              tableName: b.tableName,
+              rowNumber,
+              entityId: rawId,
+              columnName: b.headers[b.eventPivotSpec.amountColIdx],
+              rawValue: parsedAmt.raw,
+              severity: "warning",
+              code: "INVALID_NUMBER",
+              message: `流水金额列「${b.headers[b.eventPivotSpec.amountColIdx]}」出现非法文本「${parsedAmt.raw}」`,
+              resolution: "已按 0 记账，请核对原流水金额",
+            });
+          } else if (parsedAmt.status === "negative") {
+            amt = Math.abs(Math.round(parsedAmt.value));
+            reconciliationTracker.absConvertedCount++;
+          } else {
+            amt = Math.round(parsedAmt.value);
+          }
+        }
+
+        if (!mapped) {
+          reconciliationTracker.recordUnmapped(rawEvtCell);
+          pushIssue({
+            tableName: b.tableName,
+            rowNumber,
+            entityId: rawId,
+            columnName: b.headers[b.eventPivotSpec.eventColIdx],
+            rawValue: rawEvtCell || "(空)",
+            severity: "warning",
+            code: "UNMAPPED_EVENT",
+            message: `流水状态「${rawEvtCell || "(空)"}」未命中任何算账规则`,
+            resolution: "该条流水未计入任何指标，建议补充映射规则",
+          });
+        } else if (mapped.action === "ignore") {
+          reconciliationTracker.ignoredRows++;
+        } else {
+          reconciliationTracker.accountedRows++;
           switch (mapped.action) {
             case "usage_and_submit":
               vals.usage = amt;
               vals.submitted = 1;
+              reconciliationTracker.grossDeductAmount += amt;
               break;
             case "rollback_and_fail":
               vals.failed = 1;
               vals.rollbackDeduction = amt;
+              reconciliationTracker.rollbackAmount += amt;
               break;
             case "submit_only":
               vals.submitted = 1;
@@ -644,10 +807,12 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
               break;
             case "outcome_only":
               vals.outcome = amt;
+              reconciliationTracker.outcomeAmount += amt;
               break;
             case "custom_metric_sum":
               if (mapped.customMetricKey?.trim()) {
                 addValueToCustomBucket(rowCustomBuckets, mapped.customMetricKey.trim(), amt, "sum");
+                reconciliationTracker.customSumAmount += amt;
               }
               break;
             case "custom_metric_count":
@@ -655,22 +820,39 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
                 addValueToCustomBucket(rowCustomBuckets, mapped.customMetricKey.trim(), 1, "sum");
               }
               break;
-            case "ignore":
-              break;
           }
         }
       } else {
-        vals.usage = b.colIdx.usage >= 0 ? parseNonNegInt(cols[b.colIdx.usage]) : 0;
-        vals.outcome = b.colIdx.outcome >= 0 ? parseNonNegInt(cols[b.colIdx.outcome]) : 0;
-        vals.submitted = b.colIdx.submitted >= 0 ? parseNonNegInt(cols[b.colIdx.submitted]) : 0;
-        vals.failed = b.colIdx.failed >= 0 ? parseNonNegInt(cols[b.colIdx.failed]) : 0;
-        vals.succeeded = b.colIdx.succeeded >= 0 ? parseNonNegInt(cols[b.colIdx.succeeded]) : 0;
-        vals.adopted = b.colIdx.adopted >= 0 ? parseNonNegInt(cols[b.colIdx.adopted]) : 0;
+        vals.usage = parseBundleNum(cols[b.colIdx.usage], rowNumber, rawId, b.colIdx.usage);
+        vals.outcome = parseBundleNum(cols[b.colIdx.outcome], rowNumber, rawId, b.colIdx.outcome);
+        vals.submitted = parseBundleNum(cols[b.colIdx.submitted], rowNumber, rawId, b.colIdx.submitted);
+        vals.failed = parseBundleNum(cols[b.colIdx.failed], rowNumber, rawId, b.colIdx.failed);
+        vals.succeeded = parseBundleNum(cols[b.colIdx.succeeded], rowNumber, rawId, b.colIdx.succeeded);
+        vals.adopted = parseBundleNum(cols[b.colIdx.adopted], rowNumber, rawId, b.colIdx.adopted);
       }
 
       for (const cs of b.customMetricSpecs) {
-        const val = parseMetricNumber(cols[cs.idx]);
-        addValueToCustomBucket(rowCustomBuckets, cs.def.key, val, cs.def.aggregation);
+        const parsedCm = parseStrictNumberCell(cols[cs.idx]);
+        if (parsedCm.status === "missing") {
+          missingCellCount++;
+          continue;
+        }
+        if (parsedCm.status === "invalid") {
+          invalidNumberCount++;
+          pushIssue({
+            tableName: b.tableName,
+            rowNumber,
+            entityId: rawId,
+            columnName: b.headers[cs.idx],
+            rawValue: parsedCm.raw,
+            severity: "warning",
+            code: "INVALID_NUMBER",
+            message: `自定义指标列「${b.headers[cs.idx]}」出现非数字文本「${parsedCm.raw}」`,
+            resolution: "已跳过该单元格，不计入求和或均值分母",
+          });
+          continue;
+        }
+        addValueToCustomBucket(rowCustomBuckets, cs.def.key, parsedCm.value, cs.def.aggregation);
       }
 
       if (!target) {
@@ -682,6 +864,8 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           owner: rowOwner,
           segment: rowSegment,
           ...vals,
+          sourceTable: b.tableName,
+          firstRowNumber: rowNumber,
           customBuckets: rowCustomBuckets,
         };
         localRows.set(key, target);
@@ -705,6 +889,8 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
           owner: rowOwner || target.owner,
           segment: rowSegment || target.segment,
           ...vals,
+          sourceTable: b.tableName,
+          firstRowNumber: rowNumber,
           customBuckets: rowCustomBuckets,
         });
       }
@@ -797,6 +983,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       dimensionMap,
       mergedRows: [],
       customMetricDefinitions: [],
+      allPresentFields,
       preview: {
         dimensionOnlyUpdate: true,
         joinStrategy,
@@ -813,6 +1000,20 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
         unmatchedDimensionIds: unmatchedDimensionIds.slice(0, 30),
         previewRows: previewRows.slice(0, 10),
         warnings: warnings.slice(0, 15),
+        quality: {
+          totalSourceRows,
+          parsedRows: totalSourceRows - totalSkippedRows,
+          skippedRows: totalSkippedRows,
+          missingCellCount,
+          invalidNumberCount,
+          negativeNumberCount,
+          protectedFields: [],
+          insertedRows: 0,
+          updatedRows: matchedCount,
+          totalIssueCount,
+          rowIssues,
+          reconciliation: null,
+        },
       },
     };
   }
@@ -859,6 +1060,17 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     } else if (submitted === 0 && (succeeded > 0 || failed > 0)) {
       submitted = succeeded + failed;
     } else if (submitted > 0 && failed > submitted) {
+      pushIssue({
+        tableName: fact.sourceTable,
+        rowNumber: fact.firstRowNumber,
+        entityId: finalId,
+        columnName: "failed",
+        rawValue: `${failed}/${submitted}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `失败数(${failed})大于发起数(${submitted})`,
+        resolution: `失败数已截断为 ${submitted}，成功数置 0`,
+      });
       if (warnings.length < 25) {
         warnings.push(
           `合并记录 (${finalId}/${fact.period}) 失败数(${failed})大于发起数(${submitted})，已自动截断为 ${submitted}`
@@ -868,6 +1080,17 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       succeeded = 0;
     } else if (submitted > 0 && failed + succeeded > submitted) {
       const corrected = failed + succeeded;
+      pushIssue({
+        tableName: fact.sourceTable,
+        rowNumber: fact.firstRowNumber,
+        entityId: finalId,
+        columnName: "submitted",
+        rawValue: `${submitted} < ${failed}+${succeeded}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})`,
+        resolution: `发起数已自动修正为 ${corrected}`,
+      });
       if (warnings.length < 25) {
         warnings.push(
           `合并记录 (${finalId}/${fact.period}) 失败数(${failed})+成功数(${succeeded})超过发起数(${submitted})，已修正发起数为 ${corrected}`
@@ -877,6 +1100,17 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     }
 
     if (succeeded > 0 && adopted > succeeded) {
+      pushIssue({
+        tableName: fact.sourceTable,
+        rowNumber: fact.firstRowNumber,
+        entityId: finalId,
+        columnName: "adopted",
+        rawValue: `${adopted}/${succeeded}`,
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `采纳/下载数(${adopted})大于成功数(${succeeded})`,
+        resolution: `采纳数已截断为 ${succeeded}`,
+      });
       if (warnings.length < 25) {
         warnings.push(
           `合并记录 (${finalId}/${fact.period}) 采纳/下载数(${adopted})大于成功数(${succeeded})，已自动截断为 ${succeeded}`
@@ -884,6 +1118,17 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       }
       adopted = succeeded;
     } else if (submitted > 0 && succeeded === 0 && adopted > 0) {
+      pushIssue({
+        tableName: fact.sourceTable,
+        rowNumber: fact.firstRowNumber,
+        entityId: finalId,
+        columnName: "adopted",
+        rawValue: String(adopted),
+        severity: "warning",
+        code: "FUNNEL_CLAMPED",
+        message: `成功数为 0 但采纳/下载数为 ${adopted}`,
+        resolution: "采纳数已修正为 0",
+      });
       if (warnings.length < 25) {
         warnings.push(
           `合并记录 (${finalId}/${fact.period}) 成功数为 0 但采纳/下载数为 ${adopted}，已修正为 0`
@@ -892,7 +1137,28 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       adopted = 0;
     }
 
-    const netUsage = Math.max(0, fact.usage - fact.rollbackDeduction);
+    let netUsage = fact.usage - fact.rollbackDeduction;
+    if (netUsage < 0) {
+      const clampedDiff = Math.abs(netUsage);
+      if (reconciliationTracker) {
+        reconciliationTracker.clampedDiffAmount += clampedDiff;
+      }
+      pushIssue({
+        tableName: fact.sourceTable,
+        rowNumber: fact.firstRowNumber,
+        entityId: finalId,
+        columnName: "usage",
+        rawValue: `${fact.usage} - ${fact.rollbackDeduction}`,
+        severity: "warning",
+        code: "ROLLBACK_EXCEEDS_USAGE",
+        message: `主体 ${finalId} (${fact.period}) 回滚冲减(${fact.rollbackDeduction})大于毛消耗(${fact.usage})`,
+        resolution: `净消耗已保底为 0，截断差额 ${clampedDiff}`,
+      });
+      netUsage = 0;
+    }
+    if (reconciliationTracker) {
+      reconciliationTracker.netUsageAmount += netUsage;
+    }
     const customMetrics = finalizeCustomBuckets(fact.customBuckets);
 
     mergedRows.push({
@@ -939,10 +1205,45 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
     );
   }
 
+  // 漏斗推导字段同步计入 presentFields（保证增量更新时推导出的 succeeded/failed/submitted 能正常落库）
+  if (allPresentFields.has("submitted") && !allPresentFields.has("succeeded")) {
+    allPresentFields.add("succeeded");
+  }
+  if (
+    allPresentFields.has("submitted") &&
+    allPresentFields.has("succeeded") &&
+    !allPresentFields.has("failed")
+  ) {
+    allPresentFields.add("failed");
+  }
+  if (
+    !allPresentFields.has("submitted") &&
+    (allPresentFields.has("succeeded") || allPresentFields.has("failed"))
+  ) {
+    allPresentFields.add("submitted");
+  }
+
+  const reconciliation = reconciliationTracker ? reconciliationTracker.finalize() : null;
+  const quality: ImportQualityReport = {
+    totalSourceRows,
+    parsedRows: totalSourceRows - totalSkippedRows,
+    skippedRows: totalSkippedRows,
+    missingCellCount,
+    invalidNumberCount,
+    negativeNumberCount,
+    protectedFields: [],
+    insertedRows: 0,
+    updatedRows: 0,
+    totalIssueCount,
+    rowIssues,
+    reconciliation,
+  };
+
   return {
     dimensionMap,
     mergedRows,
     customMetricDefinitions: collectedMetricDefs,
+    allPresentFields,
     preview: {
       dimensionOnlyUpdate: false,
       joinStrategy,
@@ -956,6 +1257,7 @@ function buildMultiTablePlan(options: MultiTableImportOptions): ComputedMultiTab
       unmatchedDimensionIds: unmatchedDimensionIds.slice(0, 30),
       previewRows: mergedRows.slice(0, 10),
       warnings: warnings.slice(0, 15),
+      quality,
     },
   };
 }
@@ -981,6 +1283,8 @@ export function importMultiTables(
 
   // 分支 A：纯维度表批量更新已有历史记录的 name / owner
   if (plan.preview.dimensionOnlyUpdate) {
+    const batchId = generateBatchId();
+    const rollbackSnapshotFile = savePreImportBatchSnapshot(batchId);
     const updateUsageNameOwner = db.prepare(`
       UPDATE usage_metrics_weekly
       SET name = COALESCE(?, name),
@@ -1015,65 +1319,46 @@ export function importMultiTables(
       throw err;
     }
 
+    recordImportBatch({
+      batchId,
+      sourceType: "multi_table",
+      sourceNames: plan.preview.tableSummaries.map((t) => t.tableName),
+      mode,
+      importedRows: 0,
+      insertedRows: 0,
+      updatedRows,
+      skippedRows: plan.preview.quality?.skippedRows || 0,
+      issueCount: plan.preview.quality?.totalIssueCount || 0,
+      protectedFields: ["消耗量(usage)", "有效产出(outcome)", "漏斗指标(submitted/failed/succeeded/adopted)"],
+      reconciliation: null,
+      rowIssues: plan.preview.quality?.rowIssues || [],
+      rollbackSnapshotFile,
+    });
+
     return {
       ...plan.preview,
       mode,
       importedRows: 0,
       updatedExistingRows: updatedRows,
+      batchId,
     };
   }
 
-  // 分支 B：标准多表合并结果写入 usage_metrics_weekly
+  // 分支 B：标准多表合并结果写入 usage_metrics_weekly（启用增量更新保护 + 批次留痕）
   if (plan.mergedRows.length === 0) {
     throw new Error("多表关联后有效记录数为 0，请检查各表主键列配置或连接策略。");
   }
 
-  const upsertStmt = db.prepare(`
-    INSERT INTO usage_metrics_weekly (
-      id, name, owner, segment, period,
-      usage, outcome,
-      submitted, failed, succeeded, adopted, custom_metrics_json
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id, period) DO UPDATE SET
-      name = excluded.name,
-      owner = excluded.owner,
-      segment = excluded.segment,
-      usage = excluded.usage,
-      outcome = excluded.outcome,
-      submitted = excluded.submitted,
-      failed = excluded.failed,
-      succeeded = excluded.succeeded,
-      adopted = excluded.adopted,
-      custom_metrics_json = excluded.custom_metrics_json
-  `);
-
-  db.exec("BEGIN TRANSACTION;");
-  try {
-    if (mode === "replace") {
-      db.exec("DELETE FROM usage_metrics_weekly;");
-    }
-    for (const r of plan.mergedRows) {
-      upsertStmt.run(
-        r.id,
-        r.name,
-        r.owner,
-        r.segment,
-        r.period,
-        r.usage,
-        r.outcome,
-        r.submitted,
-        r.failed,
-        r.succeeded,
-        r.adopted,
-        JSON.stringify(r.custom_metrics || {})
-      );
-    }
-    db.exec("COMMIT;");
-  } catch (err) {
-    db.exec("ROLLBACK;");
-    throw err;
-  }
+  const batchId = generateBatchId();
+  const rollbackSnapshotFile = savePreImportBatchSnapshot(batchId);
+  const upsertStats = safeUpsertUsageRows(
+    plan.mergedRows.map((r) => ({
+      ...r,
+      customMetrics: r.custom_metrics || {},
+    })),
+    plan.allPresentFields,
+    mode
+  );
 
   if (plan.customMetricDefinitions.length > 0) {
     saveCustomMetricDefinitions(
@@ -1084,10 +1369,58 @@ export function importMultiTables(
     clearCustomMetricDefinitions();
   }
 
-  return {
-    ...plan.preview,
+  const finalWarnings = [...plan.preview.warnings];
+  if (upsertStats.protectedFields.length > 0) {
+    finalWarnings.push(
+      `增量更新保护生效：已保留原库中本次未提供的字段（${upsertStats.protectedFields.join("、")}），未做归零覆盖`
+    );
+  }
+
+  const finalQuality: ImportQualityReport = plan.preview.quality
+    ? {
+        ...plan.preview.quality,
+        protectedFields: upsertStats.protectedFields,
+        insertedRows: upsertStats.insertedRows,
+        updatedRows: upsertStats.updatedRows,
+      }
+    : {
+        totalSourceRows: plan.mergedRows.length,
+        parsedRows: plan.mergedRows.length,
+        skippedRows: 0,
+        missingCellCount: 0,
+        invalidNumberCount: 0,
+        negativeNumberCount: 0,
+        protectedFields: upsertStats.protectedFields,
+        insertedRows: upsertStats.insertedRows,
+        updatedRows: upsertStats.updatedRows,
+        totalIssueCount: 0,
+        rowIssues: [],
+        reconciliation: null,
+      };
+
+  recordImportBatch({
+    batchId,
+    sourceType: "multi_table",
+    sourceNames: plan.preview.tableSummaries.map((t) => t.tableName),
     mode,
     importedRows: plan.mergedRows.length,
-    updatedExistingRows: 0,
+    insertedRows: upsertStats.insertedRows,
+    updatedRows: upsertStats.updatedRows,
+    skippedRows: finalQuality.skippedRows,
+    issueCount: finalQuality.totalIssueCount,
+    protectedFields: upsertStats.protectedFields,
+    reconciliation: finalQuality.reconciliation,
+    rowIssues: finalQuality.rowIssues,
+    rollbackSnapshotFile,
+  });
+
+  return {
+    ...plan.preview,
+    warnings: finalWarnings.slice(0, 15),
+    quality: finalQuality,
+    mode,
+    importedRows: plan.mergedRows.length,
+    updatedExistingRows: upsertStats.updatedRows,
+    batchId,
   };
 }

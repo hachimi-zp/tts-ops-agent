@@ -291,6 +291,7 @@ function renderDashboard(data) {
   renderOwnerScripts();
   renderTasksTable();
   renderMemoriesList();
+  renderImportBatchesTable(data.importBatches || []);
 }
 
 function renderEntityTable() {
@@ -2167,6 +2168,8 @@ async function executeMultiTablePreview() {
       data.warnings && data.warnings.length > 0
         ? `<div class="multi-preview-warns">⚠️ ${data.warnings.map(escapeHtml).join("<br/>⚠️ ")}</div>`
         : "";
+    const reconcileHtml = renderReconciliationCardHtml(data.quality?.reconciliation);
+    const previewIssuesHtml = renderRowIssuesTableHtml(data.quality?.rowIssues || [], 12);
 
     const rowsHtml = (data.previewRows || [])
       .slice(0, 6)
@@ -2188,7 +2191,9 @@ async function executeMultiTablePreview() {
       <div class="multi-preview-head">
         ✅ 预览成功：合并后 <strong>${data.mergedRowCount}</strong> 行（${data.uniqueEntities} 个主体${matchText}）
       </div>
+      ${reconcileHtml}
       ${warnHtml}
+      ${previewIssuesHtml}
       <div class="table-wrap table-wrap-compact" style="max-height:180px;margin-top:6px;">
         <table class="data-table data-table-compact">
           <thead>
@@ -2955,6 +2960,269 @@ async function restoreFromLocalBackup(fileName) {
   }
 }
 
+// --- P0: Reconciliation Card, Row-Level Issue Locator, Import Batches & Metric Glossary ---
+let currentDetailBatch = null;
+
+function renderReconciliationCardHtml(rec) {
+  if (!rec || !rec.enabled) return "";
+  const isBal = Boolean(rec.isBalanced);
+  const notesHtml = (rec.notes || []).map((n) => `<div>• ${escapeHtml(n)}</div>`).join("");
+  return `
+    <div class="reconcile-card ${isBal ? "" : "reconcile-warn"}">
+      <div class="reconcile-head">
+        ${isBal ? "✅ 流水金额与条数双维度对账平衡" : "⚠️ 流水对账提醒（存在未映射状态或差额，请核对）"}
+      </div>
+      <div><strong>对账公式：</strong>${escapeHtml(rec.balanceFormula || "")}</div>
+      <div class="reconcile-metrics-row">
+        <span class="reconcile-pill">总流水：<strong>${fmtNum(rec.totalLedgerRows)}</strong> 条</span>
+        <span class="reconcile-pill">已记账：<strong>${fmtNum(rec.accountedRows)}</strong> 条</span>
+        <span class="reconcile-pill">规则忽略：<strong>${fmtNum(rec.ignoredRows)}</strong> 条</span>
+        <span class="reconcile-pill">未映射：<strong>${fmtNum(rec.unmappedRows)}</strong> 条</span>
+        ${rec.absConvertedCount > 0 ? `<span class="reconcile-pill">负号转正：<strong>${fmtNum(rec.absConvertedCount)}</strong> 条</span>` : ""}
+      </div>
+      ${notesHtml ? `<div style="margin-top:6px;line-height:1.5;">${notesHtml}</div>` : ""}
+    </div>
+  `;
+}
+
+function renderRowIssuesTableHtml(issues, maxRows = 30) {
+  const list = Array.isArray(issues) ? issues : [];
+  if (list.length === 0) return "";
+  const shown = list.slice(0, maxRows);
+  const rowsHtml = shown
+    .map(
+      (it) => `
+      <tr>
+        <td>${escapeHtml(it.tableName || "-")}</td>
+        <td class="num"><strong>第 ${it.rowNumber} 行</strong></td>
+        <td><code>${escapeHtml(it.entityId || "-")}</code></td>
+        <td>${escapeHtml(it.columnName || "-")}</td>
+        <td><code>${escapeHtml(it.rawValue || "(空)")}</code></td>
+        <td>
+          <div>${it.severity === "error" ? "🔴" : "⚠️"} ${escapeHtml(it.message)}</div>
+          <div class="metric-sub">${escapeHtml(it.resolution)}</div>
+        </td>
+      </tr>`
+    )
+    .join("");
+  return `
+    <div class="issue-locator-box">
+      <div class="metric-sub" style="margin-bottom:4px;">
+        <strong>📍 异常行定位明细</strong>（展示前 ${shown.length} 条 / 共 ${list.length} 条，方便直接回原表核对修改）：
+      </div>
+      <div class="table-wrap table-wrap-compact" style="max-height:220px;">
+        <table class="data-table data-table-compact">
+          <thead>
+            <tr>
+              <th>来源表</th>
+              <th class="num">行号</th>
+              <th>主体 ID</th>
+              <th>列名</th>
+              <th>原始值</th>
+              <th>问题描述与自动处理方式</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function renderImportBatchesTable(batches) {
+  const tbody = document.getElementById("importBatchesBody");
+  if (!tbody) return;
+  const list = Array.isArray(batches) ? batches : [];
+  if (list.length === 0) {
+    tbody.innerHTML =
+      '<tr><td colspan="7" class="empty-state">暂无导入批次记录（导入任意 CSV / Excel 后将自动留痕）</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((b) => {
+      const filesText = (b.sourceNames || []).join(" + ") || "-";
+      const modeBadge =
+        b.mode === "replace"
+          ? '<span class="badge badge-warning">全量替换</span>'
+          : '<span class="badge badge-healthy">增量保护</span>';
+      const protNote =
+        b.protectedFields && b.protectedFields.length > 0
+          ? `<div class="metric-sub">已保护：${escapeHtml(b.protectedFields.slice(0, 3).join("、"))}${b.protectedFields.length > 3 ? "等" : ""}</div>`
+          : "";
+      let recBadge = '<span class="metric-sub">普通汇总表</span>';
+      if (b.reconciliation?.enabled) {
+        recBadge = b.reconciliation.isBalanced
+          ? '<span class="badge badge-healthy">✅ 对账平衡</span>'
+          : '<span class="badge badge-shutdown">⚠️ 对账待核查</span>';
+      }
+      const issueBadge =
+        b.issueCount > 0
+          ? `<span class="badge badge-warning">⚠️ ${b.issueCount} 处异常行</span>`
+          : '<span class="badge badge-healthy">0 异常</span>';
+      const rollbackBtn = b.rolledBack
+        ? '<span class="metric-sub">已撤回</span>'
+        : b.rollbackSnapshotFile
+        ? `<button type="button" class="btn btn-outline btn-sm rollback-batch-btn" data-batch="${escapeHtml(b.batchId)}">↩️ 撤回</button>`
+        : "";
+
+      return `
+        <tr>
+          <td>
+            <div>${escapeHtml(fmtTime(b.createdAt))}</div>
+            <div class="metric-sub"><code>${escapeHtml(b.batchId)}</code></div>
+          </td>
+          <td>${escapeHtml(filesText)}</td>
+          <td>${modeBadge}${protNote}</td>
+          <td class="num">
+            <strong>${b.importedRows}</strong>
+            <span class="metric-sub">（+${b.insertedRows} / ~${b.updatedRows}${b.skippedRows > 0 ? ` / 跳过${b.skippedRows}` : ""}）</span>
+          </td>
+          <td>${recBadge}</td>
+          <td>${issueBadge}</td>
+          <td>
+            <div class="panel-btn-group">
+              <button type="button" class="btn btn-outline btn-sm view-batch-btn" data-batch="${escapeHtml(b.batchId)}">🔍 体检详情</button>
+              ${rollbackBtn}
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".view-batch-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.batch;
+      const found = list.find((item) => item.batchId === id);
+      if (found) openBatchDetailModal(found);
+    });
+  });
+
+  tbody.querySelectorAll(".rollback-batch-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.batch;
+      if (id) void executeRollbackBatch(id);
+    });
+  });
+}
+
+function openBatchDetailModal(batch) {
+  currentDetailBatch = batch;
+  document.getElementById("batchDetailTitle").textContent = `🔍 导入批次体检：${batch.batchId}`;
+  document.getElementById("batchDetailSub").textContent =
+    `导入时间：${fmtTime(batch.createdAt)} · 来源：${(batch.sourceNames || []).join(" + ")} · 模式：${
+      batch.mode === "replace" ? "全量替换" : "增量保护合并"
+    }`;
+
+  const protHtml =
+    batch.protectedFields && batch.protectedFields.length > 0
+      ? `<div class="safety-section" style="margin-bottom:10px;">
+           <div class="safety-section-title">🛡️ 本次增量更新已自动保护的原有字段（未被归零或覆盖）</div>
+           <div class="reconcile-metrics-row" style="margin-top:6px;">
+             ${batch.protectedFields.map((f) => `<span class="reconcile-pill">${escapeHtml(f)}</span>`).join("")}
+           </div>
+         </div>`
+      : "";
+
+  const recHtml = renderReconciliationCardHtml(batch.reconciliation);
+  const issuesHtml =
+    batch.rowIssues && batch.rowIssues.length > 0
+      ? renderRowIssuesTableHtml(batch.rowIssues, 100)
+      : '<div class="empty-state" style="padding:14px;">✅ 本次导入未发现任何缺失主键、非法数字或漏斗越界异常行！</div>';
+
+  document.getElementById("batchDetailBody").innerHTML = `
+    <div class="reconcile-metrics-row" style="margin-bottom:10px;">
+      <span class="reconcile-pill">入库汇总行：<strong>${batch.importedRows}</strong></span>
+      <span class="reconcile-pill">新增行：<strong>${batch.insertedRows}</strong></span>
+      <span class="reconcile-pill">更新行：<strong>${batch.updatedRows}</strong></span>
+      <span class="reconcile-pill">跳过行：<strong>${batch.skippedRows}</strong></span>
+      <span class="reconcile-pill">异常行总计：<strong>${batch.issueCount}</strong></span>
+    </div>
+    ${protHtml}
+    ${recHtml}
+    ${issuesHtml}
+  `;
+
+  document.getElementById("batchDetailModal").classList.remove("hidden");
+}
+
+function closeBatchDetailModal() {
+  document.getElementById("batchDetailModal").classList.add("hidden");
+}
+
+async function executeRollbackBatch(batchId) {
+  const ok = window.confirm(
+    `确定一键撤回导入批次「${batchId}」吗？\n\n撤回后将恢复到该次导入之前的完整数据状态，并自动重新巡检。`
+  );
+  if (!ok) return;
+  try {
+    const resp = await fetch(`/api/import-batches/${encodeURIComponent(batchId)}/rollback`, {
+      method: "POST",
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || "撤回批次失败");
+    }
+    appendChatMessage("agent", `↩️ [导入批次已撤回] ${data.message}`);
+    if (data.ack?.taskId) {
+      await pollUntilTaskComplete(data.ack.taskId, "导入批次已撤回，看板已恢复！");
+    } else {
+      await fetchDashboard();
+      showToast(data.message, "success");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function openGlossaryModal() {
+  const box = document.getElementById("glossaryContentBox");
+  const sub = document.getElementById("glossarySubtitle");
+  let glossary = state.dashboard?.metricGlossary;
+  if (!glossary) {
+    try {
+      const resp = await fetch("/api/metrics/glossary");
+      const data = await resp.json();
+      if (resp.ok && data.ok) glossary = data.glossary;
+    } catch {
+      // ignore
+    }
+  }
+  const catNames = {
+    core_kpi: "大盘核心 KPI",
+    funnel: "漏斗与周环比",
+    tier_rule: "预警分级判定",
+    data_governance: "防误报与对账口径",
+    custom_metric: "自定义业务指标",
+  };
+  if (sub && glossary?.presetName) {
+    sub.textContent = `当前业务场景：${glossary.presetName} · 所有数字、分子分母与缺失值口径完全透明`;
+  }
+  const items = glossary?.items || [];
+  box.innerHTML = items
+    .map(
+      (it) => `
+      <div class="glossary-card">
+        <div class="glossary-card-head">
+          <strong>${escapeHtml(it.name)}</strong>
+          <span class="badge badge-normal">${escapeHtml(catNames[it.category] || it.category)}</span>
+        </div>
+        <div class="glossary-formula">${escapeHtml(it.formula)}</div>
+        <div class="glossary-meta">
+          ${it.numerator ? `<div><strong>分子：</strong>${escapeHtml(it.numerator)} ｜ <strong>分母：</strong>${escapeHtml(it.denominator || "-")}</div>` : ""}
+          <div><strong>业务说明：</strong>${escapeHtml(it.description)}</div>
+          <div><strong>缺失值/防误报口径：</strong>${escapeHtml(it.missingValuePolicy)}</div>
+        </div>
+      </div>`
+    )
+    .join("");
+  document.getElementById("glossaryModal").classList.remove("hidden");
+}
+
+function closeGlossaryModal() {
+  document.getElementById("glossaryModal").classList.add("hidden");
+}
+
 // --- Init & Event Wiring ---
 function initEvents() {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -3129,6 +3397,39 @@ function initEvents() {
   document.getElementById("refreshLocalBackupsBtn").addEventListener("click", () => void refreshLocalBackups());
   document.getElementById("privacyBackupModal").addEventListener("click", (e) => {
     if (e.target.id === "privacyBackupModal") closePrivacyBackupModal();
+  });
+
+  // Metric Glossary & Import Batch Controls
+  document.getElementById("glossaryOpenBtn").addEventListener("click", () => void openGlossaryModal());
+  document.getElementById("openGlossaryFromBatchBtn").addEventListener("click", () => void openGlossaryModal());
+  document.getElementById("glossaryModalClose").addEventListener("click", closeGlossaryModal);
+  document.getElementById("glossaryDoneBtn").addEventListener("click", closeGlossaryModal);
+  document.getElementById("glossaryModal").addEventListener("click", (e) => {
+    if (e.target.id === "glossaryModal") closeGlossaryModal();
+  });
+
+  document.getElementById("batchDetailModalClose").addEventListener("click", closeBatchDetailModal);
+  document.getElementById("batchDetailDoneBtn").addEventListener("click", closeBatchDetailModal);
+  document.getElementById("batchDetailModal").addEventListener("click", (e) => {
+    if (e.target.id === "batchDetailModal") closeBatchDetailModal();
+  });
+  document.getElementById("batchCopyIssuesBtn").addEventListener("click", () => {
+    const issues = currentDetailBatch?.rowIssues || [];
+    if (issues.length === 0) {
+      showToast("当前批次无异常行可复制", "info");
+      return;
+    }
+    const text = issues
+      .map(
+        (it) =>
+          `[${it.tableName} 第${it.rowNumber}行] ID=${it.entityId || "-"} 列=${it.columnName || "-"} 原值=${it.rawValue || "(空)"} -> ${it.message}（${it.resolution}）`
+      )
+      .join("\n");
+    void copyTextToClipboard(text, `已复制 ${issues.length} 条异常行定位清单！`);
+  });
+  document.getElementById("refreshBatchesBtn").addEventListener("click", async () => {
+    await fetchDashboard();
+    showToast("导入批次列表已刷新", "success");
   });
 
   // Feishu Modal Controls

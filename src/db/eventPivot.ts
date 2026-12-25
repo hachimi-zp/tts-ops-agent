@@ -2,6 +2,7 @@ import type {
   CustomMetricDefinition,
   EventActionTarget,
   EventValueMapping,
+  LedgerReconciliationReport,
   MetricAggregation,
 } from "../types.js";
 import { cleanTextCell, parseCsvLine, type CanonicalField } from "./csvImporter.js";
@@ -32,15 +33,129 @@ const EVENT_COL_NAME_RE =
 const AMOUNT_COL_NAME_RE =
   /(积分|金额|费用|消耗|扣除|获取|数量|额度|字符|token|credit|amount|cost|value|price|points)/i;
 
-export function parseMetricNumber(raw: string | undefined): number {
-  if (!raw) return 0;
-  const cleaned = raw.replace(/^'+/, "").replace(/[,\s_]/g, "");
-  if (!cleaned || /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|None|NaN)$/i.test(cleaned)) {
-    return 0;
+export interface ParsedNumericCell {
+  status: "missing" | "valid" | "negative" | "invalid";
+  value: number;
+  raw: string;
+}
+
+const MISSING_CELL_RE =
+  /^(#N\/A|#DIV\/0!|#VALUE!|#REF!|#NAME\?|NULL|null|None|NaN|N\/A|NA|-|--|—|\(空白\)|\(blank\))$/i;
+
+/**
+ * 严格区分「缺失/空单元格」「有效非负数」「负数」「非法文本」：
+ * - 空值 / N/A / -- → missing（用于避免把空单元格混入均值分母）
+ * - 非数字文本 → invalid（用于异常行精准定位）
+ * - 负数 → negative（用于普通表预警或在流水表中安全取绝对值记账）
+ */
+export function parseStrictNumberCell(raw: string | undefined): ParsedNumericCell {
+  const original = String(raw ?? "").trim();
+  const stripped = original.replace(/^'+/, "").trim();
+  if (!stripped || MISSING_CELL_RE.test(stripped)) {
+    return { status: "missing", value: 0, raw: original };
+  }
+  const cleaned = stripped.replace(/[,\s_¥$￥%]/g, "");
+  if (!cleaned) {
+    return { status: "missing", value: 0, raw: original };
   }
   const num = Number(cleaned);
-  if (!Number.isFinite(num)) return 0;
-  return Math.round(num * 100) / 100;
+  if (!Number.isFinite(num)) {
+    return { status: "invalid", value: 0, raw: original };
+  }
+  const rounded = Math.round(num * 100) / 100;
+  if (rounded < 0) {
+    return { status: "negative", value: rounded, raw: original };
+  }
+  return { status: "valid", value: rounded, raw: original };
+}
+
+export function parseMetricNumber(raw: string | undefined): number {
+  const parsed = parseStrictNumberCell(raw);
+  if (parsed.status === "missing" || parsed.status === "invalid") return 0;
+  return parsed.value;
+}
+
+export class LedgerReconciliationTracker {
+  public totalLedgerRows = 0;
+  public accountedRows = 0;
+  public ignoredRows = 0;
+  public unmappedRows = 0;
+  public absConvertedCount = 0;
+  public grossDeductAmount = 0;
+  public rollbackAmount = 0;
+  public clampedDiffAmount = 0;
+  public netUsageAmount = 0;
+  public customSumAmount = 0;
+  public outcomeAmount = 0;
+  private readonly unmappedCounts = new Map<string, number>();
+
+  public recordUnmapped(rawEvent: string): void {
+    this.unmappedRows++;
+    const label = rawEvent.trim() || "(空状态)";
+    this.unmappedCounts.set(label, (this.unmappedCounts.get(label) || 0) + 1);
+  }
+
+  public finalize(): LedgerReconciliationReport {
+    const unmappedEventValues = Array.from(this.unmappedCounts.entries())
+      .map(([value, count]) => ({ value, count }))
+      .sort((a, b) => b.count - a.count);
+
+    const expectedNet = Math.round(
+      (this.grossDeductAmount - this.rollbackAmount + this.clampedDiffAmount) * 100
+    ) / 100;
+    const actualNet = Math.round(this.netUsageAmount * 100) / 100;
+    const amountMatches = Math.abs(expectedNet - actualNet) < 0.01;
+    const rowMatches =
+      this.accountedRows + this.ignoredRows + this.unmappedRows === this.totalLedgerRows;
+    const isBalanced = amountMatches && rowMatches && this.unmappedRows === 0;
+
+    const notes: string[] = [];
+    if (this.absConvertedCount > 0) {
+      notes.push(
+        `检测到 ${this.absConvertedCount} 条带负号金额流水（如扣费记作 -100），已自动按绝对值入账，避免被误算为 0。`
+      );
+    }
+    if (this.clampedDiffAmount > 0) {
+      notes.push(
+        `存在回滚/退款大于当周毛消耗的记录（差额共 ${this.clampedDiffAmount.toLocaleString("zh-CN")}），净消耗已保底为 0，请在核账时关注跨周退款。`
+      );
+    }
+    if (this.unmappedRows > 0) {
+      const sample = unmappedEventValues
+        .slice(0, 5)
+        .map((u) => `${u.value}(${u.count}条)`)
+        .join("、");
+      notes.push(`有 ${this.unmappedRows} 条流水状态未配置映射规则：${sample}，请确认是否遗漏记账。`);
+    }
+    if (isBalanced) {
+      notes.push("流水条数与金额双维度对账完全平衡（毛消耗 - 回滚 + 截断差额 = 入库净消耗）。");
+    }
+
+    const balanceFormula = `毛消耗(${this.grossDeductAmount.toLocaleString("zh-CN")}) - 回滚冲减(${this.rollbackAmount.toLocaleString("zh-CN")})${
+      this.clampedDiffAmount > 0
+        ? ` + 归零截断差额(${this.clampedDiffAmount.toLocaleString("zh-CN")})`
+        : ""
+    } = 入库净消耗(${actualNet.toLocaleString("zh-CN")})`;
+
+    return {
+      enabled: true,
+      totalLedgerRows: this.totalLedgerRows,
+      accountedRows: this.accountedRows,
+      ignoredRows: this.ignoredRows,
+      unmappedRows: this.unmappedRows,
+      unmappedEventValues,
+      absConvertedCount: this.absConvertedCount,
+      grossDeductAmount: Math.round(this.grossDeductAmount * 100) / 100,
+      rollbackAmount: Math.round(this.rollbackAmount * 100) / 100,
+      clampedDiffAmount: Math.round(this.clampedDiffAmount * 100) / 100,
+      netUsageAmount: actualNet,
+      customSumAmount: Math.round(this.customSumAmount * 100) / 100,
+      outcomeAmount: Math.round(this.outcomeAmount * 100) / 100,
+      isBalanced,
+      balanceFormula,
+      notes,
+    };
+  }
 }
 
 export function suggestActionForEventValue(value: string): {
