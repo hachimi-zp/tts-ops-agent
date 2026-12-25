@@ -278,6 +278,16 @@ export function initSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_import_batches_created
       ON import_batches(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS rule_versions (
+      version INTEGER PRIMARY KEY AUTOINCREMENT,
+      change_summary TEXT NOT NULL,
+      changed_by TEXT NOT NULL DEFAULT 'ops_console',
+      rule_thresholds_json TEXT NOT NULL,
+      segment_policies_json TEXT NOT NULL,
+      custom_alert_rules_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   migrateLegacyUsageTable(db);

@@ -50,7 +50,11 @@ import {
   handleFeishuCardCallback,
   pushToFeishuWebhook,
 } from "../integrations/feishu.js";
-import { hasValidApiKey } from "../llm/client.js";
+import {
+  buildOfflineHealthReport,
+  buildOfflineOwnerScripts,
+  hasValidApiKey,
+} from "../llm/client.js";
 import {
   getPrivacySettings,
   updatePrivacySettings,
@@ -69,6 +73,12 @@ import {
   rollbackImportBatch,
 } from "../db/importBatchService.js";
 import { buildMetricGlossary } from "../rules/metricGlossaryService.js";
+import {
+  captureRuleVersion,
+  ensureInitialRuleVersion,
+  listRuleVersions,
+  rollbackToRuleVersion,
+} from "../rules/ruleVersionService.js";
 import type {
   CustomMetricColumnConfig,
   CustomMetricDefinition,
@@ -79,6 +89,7 @@ import type {
   EventPivotConfig,
   InspectionResult,
   MemoryRuleRow,
+  PeriodReplaySummary,
   RuleThresholds,
   TaskRow,
   UsageRow,
@@ -251,7 +262,7 @@ function getLatestCompletedInspection(): InspectionResult | null {
   }
 }
 
-function buildDashboardSnapshot(router: OpsRouter) {
+function buildDashboardSnapshot(router: OpsRouter, requestedPeriod?: string) {
   const db = getDb();
   const usageRows = db
     .prepare("SELECT * FROM usage_metrics_weekly ORDER BY id ASC, period ASC")
@@ -259,6 +270,14 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const activeMemoryRows = db
     .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
     .all() as unknown as MemoryRuleRow[];
+
+  const availablePeriods = Array.from(new Set(usageRows.map((r) => r.period))).sort((a, b) =>
+    b.localeCompare(a)
+  );
+  const latestPeriod = availablePeriods[0] || "N/A";
+  const cleanRequested =
+    requestedPeriod && availablePeriods.includes(requestedPeriod) ? requestedPeriod : undefined;
+  const isHistoricalReplay = Boolean(cleanRequested && cleanRequested !== latestPeriod);
 
   const ruleThresholds = getRuleThresholds();
   const segmentPolicies = listSegmentPolicies();
@@ -268,7 +287,7 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const { periodLabel, evaluations } = evaluateEntities(
     usageRows,
     activeMemoryRows,
-    undefined,
+    cleanRequested,
     ruleThresholds,
     domainProfile,
     segmentPolicies,
@@ -322,13 +341,45 @@ function buildDashboardSnapshot(router: OpsRouter) {
   const localBackups = listLocalAutoBackups();
   const importBatches = listImportBatches(15);
   const metricGlossary = buildMetricGlossary(domainProfile, ruleThresholds, customMetrics);
+  const ruleVersions = listRuleVersions(20);
+
+  const inspectionForView = isHistoricalReplay
+    ? {
+        taskId: `replay_${periodLabel}`,
+        periodLabel,
+        generatedAt: new Date().toISOString(),
+        llmMode: "mock" as const,
+        model: "历史周期即时回放引擎",
+        healthReportMarkdown: buildOfflineHealthReport(
+          periodLabel,
+          evaluations,
+          ruleThresholds,
+          domainProfile
+        ),
+        ownerScriptsMarkdown: buildOfflineOwnerScripts(periodLabel, evaluations, domainProfile),
+      }
+    : latestInspection
+    ? {
+        taskId: latestInspection.taskId,
+        periodLabel: latestInspection.periodLabel,
+        generatedAt: latestInspection.generatedAt,
+        llmMode: latestInspection.llmMode,
+        model: latestInspection.model,
+        healthReportMarkdown: latestInspection.healthReportMarkdown,
+        ownerScriptsMarkdown: latestInspection.ownerScriptsMarkdown,
+      }
+    : null;
 
   return {
     periodLabel,
+    latestPeriod,
+    availablePeriods,
+    isHistoricalReplay,
     domainProfile,
     domainPresets: listDomainPresets(),
     ruleThresholds,
     segmentPolicies,
+    ruleVersions,
     customMetrics,
     customAlertRules,
     privacySettings,
@@ -360,17 +411,7 @@ function buildDashboardSnapshot(router: OpsRouter) {
     },
     evaluations,
     ownerScriptCards,
-    latestInspection: latestInspection
-      ? {
-          taskId: latestInspection.taskId,
-          periodLabel: latestInspection.periodLabel,
-          generatedAt: latestInspection.generatedAt,
-          llmMode: latestInspection.llmMode,
-          model: latestInspection.model,
-          healthReportMarkdown: latestInspection.healthReportMarkdown,
-          ownerScriptsMarkdown: latestInspection.ownerScriptsMarkdown,
-        }
-      : null,
+    latestInspection: inspectionForView,
     tasks: recentTasks.map((t) => {
       let triggerSource = "manual";
       try {
@@ -424,8 +465,60 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
 
       // --- REST API Routes ---
       if (method === "GET" && pathname === "/api/dashboard") {
-        const snapshot = buildDashboardSnapshot(router);
+        const reqPeriod = urlObj.searchParams.get("period")?.trim() || undefined;
+        const snapshot = buildDashboardSnapshot(router, reqPeriod);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/replay/periods") {
+        const db = getDb();
+        const usageRows = db
+          .prepare("SELECT * FROM usage_metrics_weekly ORDER BY id ASC, period ASC")
+          .all() as unknown as UsageRow[];
+        const activeMemoryRows = db
+          .prepare("SELECT * FROM memory_rules WHERE is_active = 1 ORDER BY id DESC")
+          .all() as unknown as MemoryRuleRow[];
+        const thresholds = getRuleThresholds();
+        const segPolicies = listSegmentPolicies();
+        const domain = getDomainProfile();
+        const activeCustomAlerts = listCustomAlertRules().filter((r) => r.isActive);
+        const periods = Array.from(new Set(usageRows.map((r) => r.period))).sort((a, b) =>
+          b.localeCompare(a)
+        );
+        const summaries: PeriodReplaySummary[] = periods.map((p) => {
+          const { evaluations: evs } = evaluateEntities(
+            usageRows,
+            activeMemoryRows,
+            p,
+            thresholds,
+            domain,
+            segPolicies,
+            activeCustomAlerts
+          );
+          const totalUsage = evs.reduce((s, e) => s + e.latest_usage, 0);
+          const totalSub = evs.reduce((s, e) => s + e.latest_submitted, 0);
+          const totalFail = evs.reduce((s, e) => s + e.latest_failed, 0);
+          const totalSucc = evs.reduce((s, e) => s + e.latest_succeeded, 0);
+          const totalAdp = evs.reduce((s, e) => s + e.latest_adopted, 0);
+          const abnormalCount = evs.filter(
+            (e) =>
+              e.raw_tier === "建议关停" ||
+              e.raw_tier === "空耗预警" ||
+              e.raw_tier === "高失败预警" ||
+              e.raw_tier === "低采纳预警" ||
+              e.custom_alert_hits.length > 0
+          ).length;
+          return {
+            period: p,
+            totalEntities: evs.length,
+            abnormalCount,
+            totalUsage,
+            overallFailureRate: totalSub > 0 ? Number(((totalFail / totalSub) * 100).toFixed(1)) : 0,
+            overallAdoptionRate: totalSucc > 0 ? Number(((totalAdp / totalSucc) * 100).toFixed(1)) : 0,
+          };
+        });
+        sendJson(res, 200, { ok: true, periods: summaries });
         return;
       }
 
@@ -496,6 +589,34 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
           ok: true,
           ruleThresholds: getRuleThresholds(),
           segmentPolicies: listSegmentPolicies(),
+          ruleVersions: listRuleVersions(20),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/rules/versions") {
+        const limitParam = Number(urlObj.searchParams.get("limit") || 20);
+        sendJson(res, 200, {
+          ok: true,
+          versions: listRuleVersions(Number.isFinite(limitParam) ? limitParam : 20),
+        });
+        return;
+      }
+
+      const ruleRollbackMatch = pathname.match(/^\/api\/rules\/versions\/(\d+)\/rollback$/);
+      if (method === "POST" && ruleRollbackMatch) {
+        const targetVersion = Number(ruleRollbackMatch[1]);
+        const result = rollbackToRuleVersion(targetVersion, "ops_console");
+        const ack = router.dispatchWeeklyInspection("manual");
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          ruleThresholds: getRuleThresholds(),
+          segmentPolicies: listSegmentPolicies(),
+          customAlertRules: listCustomAlertRules(),
+          ruleVersions: listRuleVersions(20),
+          ack,
+          message: `已一键回滚至规则版本 v${targetVersion}（并记录为新审计版本 v${result.newVersion.version}），已触发重新巡检工单 ${ack.taskId}`,
         });
         return;
       }
@@ -510,14 +631,18 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
         const body = raw
           ? (JSON.parse(raw) as { segment?: string; thresholds?: Partial<RuleThresholds> })
           : {};
+        ensureInitialRuleVersion();
         const saved = upsertSegmentPolicy(body.segment || "", body.thresholds || {});
+        const versionRec = captureRuleVersion(`保存客群分层「${saved.segment}」专属阈值`);
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           policy: saved,
           segmentPolicies: listSegmentPolicies(),
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `已保存分层「${saved.segment}」的专属阈值策略，并触发重新巡检工单 ${ack.taskId}`,
+          message: `已保存分层「${saved.segment}」的专属阈值策略（已存档版本 v${versionRec.version}），并触发重新巡检工单 ${ack.taskId}`,
         });
         return;
       }
@@ -525,18 +650,22 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       const segDeleteMatch = pathname.match(/^\/api\/rules\/segments\/(.+)$/);
       if (method === "DELETE" && segDeleteMatch) {
         const segName = decodeURIComponent(segDeleteMatch[1]);
+        ensureInitialRuleVersion();
         const ok = deleteSegmentPolicy(segName);
         if (!ok) {
           sendJson(res, 404, { ok: false, error: `未找到分层策略「${segName}」` });
           return;
         }
+        const versionRec = captureRuleVersion(`删除客群分层「${segName}」专属阈值`);
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           deletedSegment: segName,
           segmentPolicies: listSegmentPolicies(),
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `已删除分层「${segName}」专属策略，恢复继承全局阈值`,
+          message: `已删除分层「${segName}」专属策略（已存档版本 v${versionRec.version}），恢复继承全局阈值`,
         });
         return;
       }
@@ -544,25 +673,33 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       if (method === "PUT" && pathname === "/api/rules") {
         const raw = await readRequestBody(req);
         const body = raw ? (JSON.parse(raw) as Partial<RuleThresholds>) : {};
+        ensureInitialRuleVersion();
         const updated = updateRuleThresholds(body);
+        const versionRec = captureRuleVersion("更新全局预警分级阈值");
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           ruleThresholds: updated,
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `业务分级阈值已更新并持久化，已派发重新巡检工单 ${ack.taskId}`,
+          message: `业务分级阈值已更新并存档为版本 v${versionRec.version}，已派发重新巡检工单 ${ack.taskId}`,
         });
         return;
       }
 
       if (method === "POST" && pathname === "/api/rules/reset") {
+        ensureInitialRuleVersion();
         const reset = resetRuleThresholds();
+        const versionRec = captureRuleVersion("恢复系统默认分级阈值");
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           ruleThresholds: reset,
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `已恢复默认分级阈值，并派发重新巡检工单 ${ack.taskId}`,
+          message: `已恢复默认分级阈值（存档版本 v${versionRec.version}），并派发重新巡检工单 ${ack.taskId}`,
         });
         return;
       }
@@ -614,19 +751,23 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
               actionNote?: string;
             })
           : {};
+        ensureInitialRuleVersion();
         const created = createCustomAlertRule({
           name: body.name || "",
           severity: body.severity,
           conditions: body.conditions || [],
           actionNote: body.actionNote,
         });
+        const versionRec = captureRuleVersion(`新增自定义预警规则「${created.name}」`);
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           rule: created,
           customAlertRules: listCustomAlertRules(),
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `已新增自定义预警规则「${created.name}」，并已触发重新巡检工单 ${ack.taskId}`,
+          message: `已新增自定义预警规则「${created.name}」（存档版本 v${versionRec.version}），并已触发重新巡检工单 ${ack.taskId}`,
         });
         return;
       }
@@ -634,18 +775,22 @@ export async function startWebConsole(customPort?: number): Promise<http.Server>
       const customAlertDelMatch = pathname.match(/^\/api\/custom-alerts\/(\d+)$/);
       if (method === "DELETE" && customAlertDelMatch) {
         const ruleId = Number(customAlertDelMatch[1]);
+        ensureInitialRuleVersion();
         const ok = deleteCustomAlertRule(ruleId);
         if (!ok) {
           sendJson(res, 404, { ok: false, error: `未找到自定义预警规则 #${ruleId}` });
           return;
         }
+        const versionRec = captureRuleVersion(`删除自定义预警规则 #${ruleId}`);
         const ack = router.dispatchWeeklyInspection("manual");
         sendJson(res, 200, {
           ok: true,
           deletedId: ruleId,
           customAlertRules: listCustomAlertRules(),
+          ruleVersion: versionRec,
+          ruleVersions: listRuleVersions(20),
           ack,
-          message: `已删除自定义预警规则 #${ruleId}，并触发重新巡检`,
+          message: `已删除自定义预警规则 #${ruleId}（存档版本 v${versionRec.version}），并触发重新巡检`,
         });
         return;
       }

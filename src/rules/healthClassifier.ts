@@ -1,4 +1,5 @@
 import type {
+  AlertReasonTrace,
   ChurnRiskSignal,
   CustomAlertHit,
   CustomAlertRule,
@@ -253,10 +254,17 @@ export function evaluateEntities(
       prevAdoptionRate !== null ? Number((adoptionRate - prevAdoptionRate).toFixed(1)) : null;
 
     const entitySegment = (latest.segment || "Standard").trim() || "Standard";
+    const matchedSegPolicy = segmentPolicies.find(
+      (p) => p.segment.trim().toLowerCase() === entitySegment.toLowerCase()
+    );
+    const appliedPolicySource = matchedSegPolicy
+      ? `客群分层【${matchedSegPolicy.segment}】专属阈值`
+      : "全局阈值";
     const effThresholds = resolveThresholdsForSegment(entitySegment, thresholds, segmentPolicies);
 
     // 统计连续高耗低产周期数（严格校验相邻 ISO 周次连续性，使用该客群分层生效阈值）
     let consecutiveAnomalyPeriods = 0;
+    const anomalyPeriodList: string[] = [];
     for (let i = historyRows.length - 1; i >= 0; i--) {
       const item = historyRows[i];
       if (
@@ -267,6 +275,7 @@ export function evaluateEntities(
       }
       if (isHighBurnLowOutcome(item.usage, item.outcome, effThresholds)) {
         consecutiveAnomalyPeriods++;
+        anomalyPeriodList.unshift(item.period);
       } else {
         break;
       }
@@ -499,6 +508,107 @@ export function evaluateEntities(
       recommendedAction += `；⚠️ 并发风险：${secondaryRiskNotes.join("；")}`;
     }
 
+    // 告警原因追溯（Alert Provenance）：为每一条命中的静态阈值、环比突变、自定义预警与跨周期记忆豁免留痕
+    const alertReasons: AlertReasonTrace[] = [];
+    if (consecutiveAnomalyPeriods >= 1) {
+      const isShutdown = consecutiveAnomalyPeriods >= effThresholds.shutdownConsecutivePeriods;
+      alertReasons.push({
+        kind: "high_burn",
+        severity: isShutdown ? "critical" : "warning",
+        title: isShutdown
+          ? `连续 ${consecutiveAnomalyPeriods} 期高耗低产（命中建议关停）`
+          : "本期高耗低产（命中空耗预警）",
+        metricName: `${domain.usageLabel} & ${domain.outcomeLabel}`,
+        actualValue: `消耗 ${latest.usage.toLocaleString("zh-CN")} ${domain.usageUnit}，产出 ${latest.outcome.toLocaleString("zh-CN")} ${domain.outcomeUnit}（连续 ${consecutiveAnomalyPeriods} 期：${anomalyPeriodList.join(" → ")}）`,
+        thresholdValue: `消耗 > ${effThresholds.highBurnUsageThreshold.toLocaleString("zh-CN")} 且 产出 < ${effThresholds.lowOutcomeThreshold.toLocaleString("zh-CN")}（关停线：连续 ≥ ${effThresholds.shutdownConsecutivePeriods} 期）`,
+        ruleSource: appliedPolicySource,
+        explanation: `该${domain.entityLabel}在 ${anomalyPeriodList.join("、")} 连续满足高消耗且低产出条件，系统依据「${appliedPolicySource}」判定原始分级为【${rawTier}】。`,
+      });
+    }
+    if (highFailure) {
+      alertReasons.push({
+        kind: "high_failure",
+        severity: "critical",
+        title: `硬失败率超标（高失败预警）`,
+        metricName: "失败率",
+        actualValue: `${failureRate}%（${domain.failedLabel} ${latestFailed} / ${domain.submittedLabel} ${latestSubmitted}）`,
+        thresholdValue: `失败率 ≥ ${effThresholds.highFailureRatePct}%（且${domain.submittedLabel} ≥ ${effThresholds.minSubmittedForFailureRate}）`,
+        ruleSource: appliedPolicySource,
+        explanation: `样本量（${latestSubmitted} 次）达到统计门槛且失败率达到 ${failureRate}%，超过红线 ${effThresholds.highFailureRatePct}%。`,
+      });
+    }
+    if (lowAdoption) {
+      alertReasons.push({
+        kind: "low_adoption",
+        severity: "warning",
+        title: `${domain.adoptionRateLabel}过低（低采纳 Badcase 预警）`,
+        metricName: domain.adoptionRateLabel,
+        actualValue: `${adoptionRate}%（${domain.adoptedLabel} ${latestAdopted} / ${domain.succeededLabel} ${latestSucceeded}）`,
+        thresholdValue: `${domain.adoptionRateLabel} < ${effThresholds.lowAdoptionRatePct}%（且${domain.succeededLabel} ≥ ${effThresholds.minSucceededForAdoptionRate}）`,
+        ruleSource: appliedPolicySource,
+        explanation: `调用成功 ${latestSucceeded} 次但仅${domain.adoptedLabel} ${latestAdopted} 次，转化率低于 ${effThresholds.lowAdoptionRatePct}% 红线。`,
+      });
+    }
+    if (failureDeltaSpike && failureRateDelta !== null) {
+      alertReasons.push({
+        kind: "wow_delta",
+        severity: "warning",
+        title: "失败率周环比骤升（突变预警）",
+        metricName: "失败率周环比",
+        actualValue: `${prevFailureRate}% → ${failureRate}%（+${failureRateDelta}pp）`,
+        thresholdValue: `周环比涨幅 ≥ +${effThresholds.failureRateJumpAlertPct}pp`,
+        ruleSource: appliedPolicySource,
+        explanation: `较上一相邻周期（${prev?.period}）失败率激增 ${failureRateDelta} 个百分点，系统提前发出波动预警。`,
+      });
+    }
+    if (adoptionDeltaDrop && adoptionRateDelta !== null) {
+      alertReasons.push({
+        kind: "wow_delta",
+        severity: "warning",
+        title: `${domain.adoptionRateLabel}周环比骤降（突变预警）`,
+        metricName: `${domain.adoptionRateLabel}周环比`,
+        actualValue: `${prevAdoptionRate}% → ${adoptionRate}%（${adoptionRateDelta}pp）`,
+        thresholdValue: `周环比跌幅 ≥ ${effThresholds.adoptionRateDropAlertPct}pp`,
+        ruleSource: appliedPolicySource,
+        explanation: `较上一相邻周期（${prev?.period}）${domain.adoptionRateLabel}大幅下滑 ${Math.abs(adoptionRateDelta)} 个百分点，疑似出现效果退化或 Badcase。`,
+      });
+    }
+    for (const hit of customAlertHits) {
+      alertReasons.push({
+        kind: "custom_rule",
+        severity: hit.severity,
+        title: `命中自定义预警【${hit.name}】`,
+        metricName: "自定义条件组合",
+        actualValue: hit.summary,
+        thresholdValue: `自定义预警规则 #${hit.ruleId}`,
+        ruleSource: `自定义预警规则 #${hit.ruleId}`,
+        explanation: `全部自定义条件同时满足（${hit.summary}），建议动作：${hit.actionNote}`,
+      });
+    }
+    if (effectiveTier === "宽限期观察" && graceRule) {
+      alertReasons.push({
+        kind: "memory_override",
+        severity: "info",
+        title: "跨周期记忆豁免（由建议关停/空耗降级为宽限期观察）",
+        metricName: "宽限防误杀记忆",
+        actualValue: `记忆 #${graceRule.id}（有效至 ${graceRule.valid_until}）`,
+        thresholdValue: `覆盖原分级【${rawTier}】→【宽限期观察】`,
+        ruleSource: `跨周期业务记忆 #${graceRule.id}`,
+        explanation: `命中运营录入的宽限期规则：「${graceRule.reason}」，系统自动防误杀暂缓关停。`,
+      });
+    } else if (effectiveTier === "干预复测观察" && interventionRule) {
+      alertReasons.push({
+        kind: "memory_override",
+        severity: "info",
+        title: "已介入排查观察（转入干预复测追踪）",
+        metricName: "干预复测记忆",
+        actualValue: `记忆 #${interventionRule.id}（有效至 ${interventionRule.valid_until}）`,
+        thresholdValue: `覆盖原分级【${rawTier}】→【干预复测观察】`,
+        ruleSource: `跨周期业务记忆 #${interventionRule.id}`,
+        explanation: `已记录人工介入动作：「${interventionRule.reason}」，持续追踪周环比恢复进展。`,
+      });
+    }
+
     evaluations.push({
       id: entityId,
       name: latest.name,
@@ -529,6 +639,8 @@ export function evaluateEntities(
       custom_metrics: latestCustomMetrics,
       custom_metric_delta_pct: customMetricDeltaPct,
       custom_alert_hits: customAlertHits,
+      applied_policy_source: appliedPolicySource,
+      alert_reasons: alertReasons,
       history: historyRows.map((h) => {
         const cm = parseCustomMetricsJson(h.custom_metrics_json);
         return {

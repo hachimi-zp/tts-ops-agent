@@ -19,7 +19,9 @@
       </div>
 
       <div class="header-actions">
-        <span class="meta-pill" id="weekPill">周期：加载中...</span>
+        <select class="meta-pill period-replay-select" id="periodReplaySelect" title="切换任意历史周期进行数据回放" aria-label="切换查看或回放历史周期">
+          <option value="">周期：加载中...</option>
+        </select>
         <span class="meta-pill meta-pill-subtle" id="enginePill">引擎：--</span>
         <button class="btn btn-primary" id="csvImportOpenBtn" type="button">📥 导入 CSV 数据</button>
         <button class="btn btn-outline" id="domainConfigBtn" type="button">🌐 业务场景</button>
@@ -31,6 +33,12 @@
         <button class="btn btn-feishu" id="feishuPushBtn" type="button">📨 推送到飞书</button>
       </div>
     </header>
+
+    <!-- Historical Period Replay Banner -->
+    <div class="replay-banner hidden" id="replayBanner">
+      <div id="replayBannerText">🕰️ 历史数据回放模式</div>
+      <button class="btn btn-primary btn-sm" id="exitReplayBtn" type="button">返回最新周期</button>
+    </div>
 
     <!-- Area 1: Top KPI Overview Cards -->
     <section class="kpi-grid" aria-label="核心数据概览">
@@ -590,6 +598,16 @@
               <input type="number" id="caVal2" class="text-input" placeholder="可选第二条件阈值" step="any" />
               <button type="button" id="caAddBtn" class="btn btn-primary btn-sm">＋ 添加预警</button>
             </div>
+          </div>
+        </div>
+
+        <div class="segment-policy-section">
+          <h4>📜 规则版本历史（每次修改阈值/分层/自定义预警自动存档，支持一键回滚）</h4>
+          <p class="form-hint" style="margin:4px 0 8px;">
+            如果调完阈值后发现误报变多或口径不对，随时点回滚即可恢复到任意历史版本。
+          </p>
+          <div id="ruleVersionsList" class="segment-policy-list">
+            <div class="metric-sub">加载中...</div>
           </div>
         </div>
       </div>

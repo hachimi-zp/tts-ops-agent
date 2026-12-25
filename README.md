@@ -1,10 +1,10 @@
-# FunnelPilot — AI 产品全链路漏斗监测与成本治理 Agent（`v0.9.2`）
+# FunnelPilot — AI 产品全链路漏斗监测与成本治理 Agent（`v1.0.0`）
 
 [![CI](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/hachimi-zp/tts-ops-agent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-brightgreen.svg)](https://nodejs.org/)
 
-> **FunnelPilot（漏斗副驾驶）** 是一个面向 **AI API / AIGC / 企业级 SaaS 客户成功与成本治理团队** 的本地开箱即用运营决策 Agent（原仓库名 `tts-ops-agent`）。全面强化数据可信度与防误报底座：**缺失值严格区分 + 增量更新字段保护 + 流水金额与条数双维度对账 + 导入批次记录与一键撤回 + 异常行精准定位 + 透明指标口径说明 + 大模型可逆隐私脱敏 + 一键备份恢复 + 多表/XLSX导入 + 跨周期业务记忆闭环 + 内置 MCP Server**。
+> **FunnelPilot（漏斗副驾驶）** 是一个面向 **AI API / AIGC / 企业级 SaaS 客户成功与成本治理团队** 的本地开箱即用运营决策 Agent（原仓库名 `tts-ops-agent`）。内置 **告警原因追溯 + 规则版本管理与一键回滚 + 历史周期数据回放 + 缺失值与增量更新保护 + 流水金额对账 + 导入批次一键撤回 + 异常行精准定位 + 指标口径说明 + 大模型可逆隐私脱敏 + 一键备份恢复 + 多表/XLSX导入 + 跨周期业务记忆闭环 + 内置 MCP Server**。
 
 ---
 

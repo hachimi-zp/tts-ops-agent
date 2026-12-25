@@ -393,8 +393,56 @@ async function runHttpApiTests(): Promise<void> {
     );
     console.log("   ✅ Step 8 通过！\n");
 
+    // 2.8 v1.0.0 P1 HTTP 端到端验证：告警溯源 + 规则版本回滚 + 历史周期回放
+    console.log("▶️  [Step 9] 验证 v1.0.0 接口：/api/rules/versions、版本回滚、/api/replay/periods 与历史回放...");
+    const verBefore = (await (await fetch(`${baseUrl}/api/rules/versions`)).json()) as any;
+    assert.equal(verBefore.ok, true);
+    assert.ok(verBefore.versions.length >= 1, "应存在初始规则版本");
+    const baseVer = verBefore.versions[verBefore.versions.length - 1].version;
+
+    const putRuleV10 = await fetch(`${baseUrl}/api/rules`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ highFailureRatePct: 48 }),
+    });
+    assert.equal(putRuleV10.status, 200);
+    const putRuleJson = (await putRuleV10.json()) as any;
+    assert.ok(putRuleJson.ruleVersion?.version > baseVer, "修改规则应自动生成新版本号");
+
+    const rollbackRuleResp = await fetch(
+      `${baseUrl}/api/rules/versions/${baseVer}/rollback`,
+      { method: "POST" }
+    );
+    assert.equal(rollbackRuleResp.status, 200);
+    const rollbackRuleJson = (await rollbackRuleResp.json()) as any;
+    assert.equal(rollbackRuleJson.ok, true);
+    assert.equal(rollbackRuleJson.restoredFromVersion, baseVer);
+
+    // 历史回放周期列表与指定周期回放
+    const replayListResp = await fetch(`${baseUrl}/api/replay/periods`);
+    assert.equal(replayListResp.status, 200);
+    const replayListJson = (await replayListResp.json()) as any;
+    assert.equal(replayListJson.ok, true);
+    assert.ok(replayListJson.periods.length >= 1);
+
+    const targetHistPeriod = replayListJson.periods[replayListJson.periods.length - 1].period;
+    const replayDashResp = await fetch(
+      `${baseUrl}/api/dashboard?period=${encodeURIComponent(targetHistPeriod)}`
+    );
+    assert.equal(replayDashResp.status, 200);
+    const replayDashJson = (await replayDashResp.json()) as any;
+    assert.equal(replayDashJson.periodLabel, targetHistPeriod);
+    assert.ok(Array.isArray(replayDashJson.evaluations));
+    if (replayDashJson.evaluations.length > 0) {
+      assert.ok(
+        Array.isArray(replayDashJson.evaluations[0].alert_reasons),
+        "每个评估实体应携带 alert_reasons 告警溯源数组"
+      );
+    }
+    console.log("   ✅ Step 9 通过！\n");
+
     console.log("================================================================");
-    console.log("🎉 v0.7–v0.9.2 端到端 HTTP 集成测试全部 100% 通过！");
+    console.log("🎉 FunnelPilot v0.7–v1.0.0 端到端 HTTP 集成测试全部 100% 通过！");
     console.log("================================================================");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

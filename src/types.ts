@@ -186,6 +186,42 @@ export interface SegmentRulePolicy {
   updatedAt?: string;
 }
 
+export interface AlertReasonTrace {
+  kind:
+    | "high_burn"
+    | "high_failure"
+    | "low_adoption"
+    | "wow_delta"
+    | "custom_rule"
+    | "memory_override";
+  severity: "critical" | "warning" | "info";
+  title: string;
+  metricName: string;
+  actualValue: string;
+  thresholdValue: string;
+  ruleSource: string;
+  explanation: string;
+}
+
+export interface RuleVersionRecord {
+  version: number;
+  changeSummary: string;
+  changedBy: string;
+  ruleThresholds: RuleThresholds;
+  segmentPolicies: SegmentRulePolicy[];
+  customAlertRules: CustomAlertRule[];
+  createdAt: string;
+}
+
+export interface PeriodReplaySummary {
+  period: string;
+  totalEntities: number;
+  abnormalCount: number;
+  totalUsage: number;
+  overallFailureRate: number;
+  overallAdoptionRate: number;
+}
+
 export interface EntityEvaluation {
   id: string;
   name: string;
@@ -216,6 +252,8 @@ export interface EntityEvaluation {
   custom_metrics: Record<string, number>;
   custom_metric_delta_pct: Record<string, number | null>;
   custom_alert_hits: CustomAlertHit[];
+  applied_policy_source?: string;
+  alert_reasons?: AlertReasonTrace[];
   history: Array<{
     period: string;
     usage: number;

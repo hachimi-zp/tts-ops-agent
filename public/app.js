@@ -6,6 +6,7 @@ const state = {
   csvModalTab: "single", // "single" | "multi"
   multiTables: [],
   importTemplates: [],
+  replayPeriod: null,
   chatSessionId: `web_${Date.now()}`,
   pollingTimer: null,
 };
@@ -255,7 +256,7 @@ function renderDashboard(data) {
   const d = getDomain();
   applyDomainProfileToUi(d);
 
-  document.getElementById("weekPill").textContent = `当前周期：${data.periodLabel}`;
+  renderPeriodReplaySelector(data);
   document.getElementById("enginePill").textContent =
     data.system.llmMode === "live"
       ? `LLM 在线：${data.system.model}`
@@ -615,6 +616,44 @@ function openEntityDrawer(entityId) {
          </div>`
       : "";
 
+  const alertReasons = Array.isArray(entity.alert_reasons) ? entity.alert_reasons : [];
+  const alertTraceHtml =
+    alertReasons.length > 0
+      ? `<div class="drawer-section">
+          <h4>🔎 告警原因追溯（为什么系统判定该状态？）</h4>
+          <div class="metric-sub" style="margin-bottom:6px;">
+            生效规则来源：<strong>${escapeHtml(entity.applied_policy_source || "全局阈值")}</strong> · 原始分级：<strong>${escapeHtml(entity.raw_tier)}</strong> → 最终分级：<strong>${escapeHtml(entity.effective_tier)}</strong>
+          </div>
+          <div class="alert-trace-list">
+            ${alertReasons
+              .map((tr) => {
+                const cls =
+                  tr.severity === "critical"
+                    ? "trace-critical"
+                    : tr.severity === "info"
+                    ? "trace-info"
+                    : "";
+                return `
+                <div class="alert-trace-card ${cls}">
+                  <div class="alert-trace-head">
+                    <strong>${escapeHtml(tr.title)}</strong>
+                    <span class="badge badge-normal">${escapeHtml(tr.ruleSource)}</span>
+                  </div>
+                  <div class="alert-trace-meta">
+                    <div><strong>实际值：</strong>${escapeHtml(tr.actualValue)}</div>
+                    <div><strong>触发红线：</strong>${escapeHtml(tr.thresholdValue)}</div>
+                    <div><strong>追溯说明：</strong>${escapeHtml(tr.explanation)}</div>
+                  </div>
+                </div>`;
+              })
+              .join("")}
+          </div>
+         </div>`
+      : `<div class="drawer-section">
+          <h4>🔎 告警原因追溯</h4>
+          <div class="metric-sub">当前周期未触发任何异常告警红线（生效规则：${escapeHtml(entity.applied_policy_source || "全局阈值")}）。</div>
+         </div>`;
+
   const body = document.getElementById("drawerBody");
   body.innerHTML = `
     <div class="drawer-section">
@@ -627,6 +666,7 @@ function openEntityDrawer(entityId) {
       <p class="drawer-action-box">${escapeHtml(entity.recommended_action)}</p>
     </div>
 
+    ${alertTraceHtml}
     ${customAlertHitsHtml}
     ${customMetricsDrawerHtml}
 
@@ -910,9 +950,16 @@ function renderMemoriesList() {
 }
 
 // --- API Actions ---
-async function fetchDashboard() {
-  const resp = await fetch("/api/dashboard");
+async function fetchDashboard(periodOverride) {
+  if (periodOverride !== undefined) {
+    state.replayPeriod = periodOverride || null;
+  }
+  const qs = state.replayPeriod ? `?period=${encodeURIComponent(state.replayPeriod)}` : "";
+  const resp = await fetch(`/api/dashboard${qs}`);
   const data = await resp.json();
+  if (!data.isHistoricalReplay) {
+    state.replayPeriod = null;
+  }
   renderDashboard(data);
   return data;
 }
@@ -2368,6 +2415,7 @@ function openRulesModal() {
   }
   renderSegmentPoliciesList();
   renderCustomAlertsSection();
+  renderRuleVersionsList();
   document.getElementById("rulesModal").classList.remove("hidden");
 }
 
@@ -3223,6 +3271,89 @@ function closeGlossaryModal() {
   document.getElementById("glossaryModal").classList.add("hidden");
 }
 
+// --- v1.0: Historical Period Replay & Rule Version History ---
+function renderPeriodReplaySelector(data) {
+  const sel = document.getElementById("periodReplaySelect");
+  const banner = document.getElementById("replayBanner");
+  const bannerText = document.getElementById("replayBannerText");
+  if (!sel) return;
+
+  const periods = Array.isArray(data.availablePeriods) && data.availablePeriods.length > 0
+    ? data.availablePeriods
+    : [data.periodLabel];
+  const latest = data.latestPeriod || periods[0];
+
+  sel.innerHTML = periods
+    .map((p) => {
+      const label = p === latest ? `当前周期：${p}（最新）` : `🕰️ 历史回放：${p}`;
+      return `<option value="${escapeHtml(p)}" ${p === data.periodLabel ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+
+  const isReplay = Boolean(data.isHistoricalReplay);
+  sel.classList.toggle("is-replay", isReplay);
+  if (banner) {
+    banner.classList.toggle("hidden", !isReplay);
+    if (isReplay && bannerText) {
+      bannerText.textContent = `🕰️ 历史数据回放模式：当前正在回放 ${data.periodLabel} 周期的完整大盘、分级明细、告警原因追溯与沟通话术（不改动最新数据）`;
+    }
+  }
+}
+
+function renderRuleVersionsList() {
+  const box = document.getElementById("ruleVersionsList");
+  if (!box) return;
+  const versions = state.dashboard?.ruleVersions || [];
+  if (versions.length === 0) {
+    box.innerHTML = '<div class="metric-sub">暂无规则版本历史</div>';
+    return;
+  }
+
+  box.innerHTML = versions
+    .map((v, idx) => {
+      const th = v.ruleThresholds || {};
+      const segCount = (v.segmentPolicies || []).length;
+      const caCount = (v.customAlertRules || []).length;
+      const isLatest = idx === 0;
+      return `
+        <div class="segment-policy-item">
+          <span>
+            <strong>v${v.version}</strong>${isLatest ? ' <span class="badge badge-healthy">当前生效</span>' : ""}
+            · ${escapeHtml(v.changeSummary)}
+            <span class="metric-sub">（${escapeHtml(fmtTime(v.createdAt))} · 失败≥${th.highFailureRatePct ?? "-"}% / 采纳<${th.lowAdoptionRatePct ?? "-"}% · 分层${segCount}条 · 自定义${caCount}条）</span>
+          </span>
+          ${
+            isLatest
+              ? '<span class="metric-sub">—</span>'
+              : `<button type="button" class="btn btn-outline btn-sm rollback-rule-ver-btn" data-ver="${v.version}">↩️ 回滚此版本</button>`
+          }
+        </div>`;
+    })
+    .join("");
+
+  box.querySelectorAll(".rollback-rule-ver-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ver = Number(btn.dataset.ver);
+      if (!ver) return;
+      const ok = window.confirm(`确定一键回滚全局阈值、客群分层策略和自定义预警到规则版本 v${ver} 吗？`);
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        const resp = await fetch(`/api/rules/versions/${ver}/rollback`, { method: "POST" });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "规则版本回滚失败");
+        showToast(data.message, "success");
+        await fetchDashboard();
+        openRulesModal();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
 // --- Init & Event Wiring ---
 function initEvents() {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -3430,6 +3561,23 @@ function initEvents() {
   document.getElementById("refreshBatchesBtn").addEventListener("click", async () => {
     await fetchDashboard();
     showToast("导入批次列表已刷新", "success");
+  });
+
+  // Historical Period Replay Controls
+  document.getElementById("periodReplaySelect").addEventListener("change", async (e) => {
+    const chosen = e.target.value;
+    const latest = state.dashboard?.latestPeriod;
+    await fetchDashboard(chosen && chosen !== latest ? chosen : null);
+    showToast(
+      chosen && chosen !== latest
+        ? `已切换至历史周期 ${chosen} 回放视图`
+        : "已回到最新周期视图",
+      "success"
+    );
+  });
+  document.getElementById("exitReplayBtn").addEventListener("click", async () => {
+    await fetchDashboard(null);
+    showToast("已退出历史回放，回到最新周期", "success");
   });
 
   // Feishu Modal Controls
